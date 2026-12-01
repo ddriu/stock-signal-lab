@@ -44,9 +44,10 @@ jobs:
           # false/0 remains a kill switch; unrelated owners are never tracked.
           MODEL_RESULTS_ENABLED: 'false'
           MODEL_RESULTS_OWNER: ${{ github.repository_owner }}
-          # A delayed schedule may archive this owner's already saved inputs.
-          # It still cannot send outside the delivery window or activate Arena.
+          # A late schedule may recover this owner's exact saved close using
+          # the same durable delivery claim. No providers, models or Arena.
           REPORT_OWNER: ${{ github.repository_owner }}
+          LATE_DIGEST_RECOVERY_ENABLED: 'true'
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
           EMAIL_SMTP_HOST: smtp.gmail.com
@@ -59,8 +60,7 @@ jobs:
         run: python -m scripts.run_alerts
 
       - name: Arena · preparar y enviar sus decisiones
-        # Late recovery is archive-only: a fresh saved report must not silently
-        # turn an omitted delivery into model planning or an Arena email.
+        # Late catch-up is saved-close only, never model planning after open.
         if: ${{ !cancelled() && steps.stock.conclusion == 'success' && steps.stock.outputs.status != 'omitted_outside_window' }}
         env:
           # Keep the first stage's market session even if analysis crosses

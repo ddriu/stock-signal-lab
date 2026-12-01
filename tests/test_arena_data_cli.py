@@ -63,7 +63,7 @@ def test_recovery_requests_only_owner_analysis_then_checks_actual_archive(deploy
     assert "sender" not in calls[0] and "virtual_tracker" not in calls[0] and "review_receiver" not in calls[0]
     assert checks == [(report, {"expected_session": "2026-11-23", "owner": "synthetic-owner",
                                "universe_policy": None})]
-    assert deployment == [{"status": "ready", "report_session": "2026-11-23"}]
+    assert deployment == [{"status": "ready", "report_session": "2026-11-23", "report_id": report["report_id"]}]
     output = capsys.readouterr()
     assert "synthetic-owner" not in output.out + output.err
     assert "PRIVATE_PROVIDER_RESPONSE" not in output.out + output.err
@@ -193,7 +193,7 @@ def test_second_ready_recovery_reuses_exact_immutable_report_without_analysis(de
     monkeypatch.setattr(cli, "run_daily_alerts", lambda **_: pytest.fail("No second scan of a ready close"))
     assert cli.main(now=datetime.fromisoformat("2026-11-24T09:35:00+00:00")) == 0
     assert calls == [True] and holder["report"]["report_id"] == original_id
-    assert deployment == [{"status": "ready", "report_session": "2026-11-23"}] * 2
+    assert deployment == [{"status": "ready", "report_session": "2026-11-23", "report_id": original_id}] * 2
 
 
 def test_changed_personal_favorites_prevent_reusing_previous_ready_report(deployment, monkeypatch):
@@ -278,9 +278,10 @@ def test_actual_analysis_only_persists_archive_and_verifies_without_notification
     monkeypatch.setattr(cli, "run_daily_alerts", actual_runner)
     monkeypatch.setattr(cli, "read_arena_universe_policy", read_arena_universe_policy)
     assert cli.main(now=clock) == 0
-    assert calls == [True] and deployment == [{"status": "ready", "report_session": "2026-11-23"}]
+    assert calls == [True]
     assert not journal.list_analysis_snapshots().empty
     report = journal.get_latest_daily_score_report()
+    assert deployment == [{"status": "ready", "report_session": "2026-11-23", "report_id": report["report_id"]}]
     assert report["review_mode"] == "saved_close_archive"
     assert report["arena_quality"]["authorized"] is True
     with journal._connect() as connection:
