@@ -40,7 +40,7 @@ def configured_virtual_tracker():
 
 
 def _archive_delayed_report() -> bool:
-    """Recover only the configured repository owner's saved close, not mail."""
+    """Recover only the configured owner's saved close and opted-in delivery."""
     owner = os.getenv("REPORT_OWNER", "").strip()
     repository_owner = os.getenv("GITHUB_REPOSITORY_OWNER", "").strip()
     if not owner or not repository_owner or owner != repository_owner:
@@ -60,9 +60,25 @@ def _archive_delayed_report() -> bool:
         return False
     # Per-owner coverage and incidents belong in the private archived report,
     # not in this public repository's Actions output.
+    recover_mail = os.getenv("LATE_DIGEST_RECOVERY_ENABLED", "").strip().lower() in {
+        "true", "1", "yes", "on"}
     print(f"Archivo de cierre: archivo={result.status}. "
-          "Sólo datos guardados; sin envío ni activación de Arena.")
+          "Sólo datos guardados; sin activación de Arena.")
     _stage_output(report_archive_status=result.status, report_archive_session=result.session)
+    if recover_mail and result.report_id:
+        try:
+            from src.saved_digest_delivery import send_saved_close_digest
+            delivery = send_saved_close_digest(journal, report_id=result.report_id,
+                expected_session=result.session)
+        except Exception as exc:
+            print(f"::error::No se pudo recuperar el correo guardado ({type(exc).__name__}). "
+                  "No se repiten intentos registrados.", file=sys.stderr)
+            _stage_output(saved_delivery_status="error")
+            return False
+        print(f"Recuperación del cierre: correo_guardado={delivery.status}. "
+              "No se repiten intentos registrados ni se activa Arena.")
+        _stage_output(saved_delivery_status=delivery.status)
+        return delivery.status in {"sent", "already_claimed", "disabled"}
     return True
 
 
@@ -73,14 +89,19 @@ def main() -> int:
         session = daily_digest_session_date()
         if session is None:
             # GitHub can start the recovery job hours after its scheduled slot.
-            # The delivery window remains strict. Saved report archival is a
-            # separate owner-scoped operation and requires no provider or SMTP.
-            print("::warning::Ejecución programada omitida: arranque fuera de "
-                  "la ventana 23:00–06:00 de Europe/Madrid. "
-                  "No se ha analizado ni intentado enviar correo.",
+            # Normal analysis remains closed. Explicitly enabled catch-up may
+            # send a labelled saved-close digest with the same durable claim;
+            # never fresh providers, models or a late Arena plan.
+            recover_mail = os.getenv("LATE_DIGEST_RECOVERY_ENABLED", "").strip().lower() in {
+                "true", "1", "yes", "on"}
+            print("::warning::Análisis nocturno omitido: arranque fuera de "
+                  "la ventana 23:00–06:00 de Europe/Madrid. " +
+                  ("Se comprobará la recuperación del cierre guardado, sin recalcular."
+                   if recover_mail else "No se ha analizado ni intentado enviar correo."),
                   file=sys.stderr)
             print("Estado: omitido_fuera_de_horario. "
-                  "Sin revisión ni intento de envío; no se amplía la ventana de seguridad.")
+                  + ("Sin nueva revisión; no se amplía la ventana de análisis ni se activa Arena."
+                     if recover_mail else "Sin revisión ni intento de envío; no se amplía la ventana de seguridad."))
             _stage_output(status="omitted_outside_window")
             return 0 if _archive_delayed_report() else 1
 

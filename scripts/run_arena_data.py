@@ -130,9 +130,10 @@ def main(*, now=None) -> int:
         if getattr(journal, "owner", None) != owner:
             raise ValueError("Mismatched owner")
         reference_clock = datetime.now(timezone.utc) if now is None else now
-        if _authorized_saved_report(journal, session, reference_clock) is not None:
+        saved = _authorized_saved_report(journal, session, reference_clock)
+        if saved is not None:
             print("Arena datos: ready; archivo vigente reutilizado sin recalcular ni cambiar su identidad.")
-            _stage_output(status="ready", report_session=session)
+            _stage_output(status="ready", report_session=session, report_id=saved["report_id"])
             return 0
 
         def bound_journal(requested_owner):
@@ -150,7 +151,8 @@ def main(*, now=None) -> int:
             print("Arena datos: omitido_fuera_de_ventana tras la actualización. El archivo se conserva.")
             _stage_output(status="omitted_outside_execution_window")
             return 0
-        ready = _authorized_saved_report(journal, session, reference_clock) is not None
+        saved = _authorized_saved_report(journal, session, reference_clock)
+        ready = saved is not None
     except Exception as exc:
         # No provider strings, addresses, owner names, report IDs or credentials.
         print(f"::error::Arena datos: revisión incompleta ({type(exc).__name__}). "
@@ -160,7 +162,10 @@ def main(*, now=None) -> int:
 
     status = "ready" if ready else "blocked"
     print(f"Arena datos: {status}. Análisis y archivo privados; sin correo, modelos ni operaciones.")
-    _stage_output(status=status, report_session=session)
+    values = {"status": status, "report_session": session}
+    if saved is not None:
+        values["report_id"] = saved["report_id"]
+    _stage_output(**values)
     return 0
 
 

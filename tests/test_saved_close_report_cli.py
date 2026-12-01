@@ -7,6 +7,7 @@ import scripts.run_alerts as cli
 
 
 def test_actual_delayed_schedule_recovers_archive_without_runner_or_email(monkeypatch, capsys):
+    monkeypatch.delenv("LATE_DIGEST_RECOVERY_ENABLED", raising=False)
     monkeypatch.setenv("GITHUB_EVENT_NAME", "schedule")
     monkeypatch.setenv("GITHUB_REPOSITORY_OWNER", "synthetic-owner")
     monkeypatch.setenv("REPORT_OWNER", "synthetic-owner")
@@ -66,3 +67,25 @@ def test_workflow_declares_only_repository_scoped_report_recovery():
     workflow = (Path(__file__).parents[1] / ".github/workflows/daily-alerts.yml").read_text()
     assert "REPORT_OWNER: ${{ github.repository_owner }}" in workflow
     assert "steps.stock.outputs.status != 'omitted_outside_window'" in workflow
+
+
+def test_enabled_late_catchup_delivers_exact_archived_id_without_normal_runner(monkeypatch, capsys):
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "schedule")
+    monkeypatch.setenv("GITHUB_REPOSITORY_OWNER", "synthetic-owner")
+    monkeypatch.setenv("REPORT_OWNER", "synthetic-owner")
+    monkeypatch.setenv("LATE_DIGEST_RECOVERY_ENABLED", "true")
+    monkeypatch.setattr(cli, "daily_digest_session_date", lambda: None)
+    monkeypatch.setattr(cli, "run_daily_alerts", lambda **_: pytest.fail("No normal analysis outside window"))
+    journal = SimpleNamespace(owner="synthetic-owner")
+    monkeypatch.setattr(cli, "create_journal", lambda _: journal)
+    monkeypatch.setattr(cli, "archive_saved_close_report", lambda _: SimpleNamespace(
+        status="blocked", session="2026-11-30", report_id="a" * 64))
+    calls = []
+    import src.saved_digest_delivery as saved
+    monkeypatch.setattr(saved, "send_saved_close_digest", lambda value, **kwargs:
+        calls.append((value, kwargs)) or SimpleNamespace(status="sent", smtp_accepted=True))
+    assert cli.main() == 0
+    assert calls == [(journal, {"report_id": "a" * 64, "expected_session": "2026-11-30"})]
+    captured = capsys.readouterr()
+    assert "correo_guardado=sent" in captured.out
+    assert "No se ha analizado ni intentado enviar correo" not in captured.err
