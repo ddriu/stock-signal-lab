@@ -37,7 +37,7 @@ def main() -> int:
         return 1
     print(f"Resumen guardado: estado={result.status}; sesión={result.session}. "
           "Sin proveedores, modelos ni operaciones.")
-    return 0 if result.status in {"sent", "already_claimed", "disabled"} else 1
+    return 0 if result.status in {"sent", "already_claimed", "disabled", "pending_data"} else 1
 
 
 if __name__ == "__main__":

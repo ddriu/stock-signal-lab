@@ -1,31 +1,25 @@
-name: Arena · recuperar correo pendiente
+name: Arena · verificar ronda y correo
 
 on:
-  # This exact marker is an owner-authorized recovery for this publication,
-  # not a general send-on-push hook. Session claims still prevent duplication.
-  push:
-    branches: [main]
-    paths: [.github/workflows/arena-mail-recovery.yml]
   workflow_dispatch:
-    inputs:
-      recover_stock:
-        description: "Recuperar también el resumen guardado de Stock Signal Lab (sin repetir reservas)"
-        required: false
-        default: false
-        type: boolean
   schedule:
+    - cron: "41 23 * * 1-5"
+      timezone: "Europe/Madrid"
+    - cron: "47 1 * * 2-6"
+      timezone: "Europe/Madrid"
     - cron: "35 7 * * 1-5"
       timezone: "Europe/Madrid"
     - cron: "35 10 * * 1-5"
       timezone: "Europe/Madrid"
+    - cron: "35 16 * * 1-5"
+      timezone: "Europe/Madrid"
 
 concurrency:
-  group: stock-signal-lab-daily-alerts
+  group: stock-signal-lab-arena-close-mail
   cancel-in-progress: false
 
 jobs:
   recover-arena:
-    if: ${{ github.event_name != 'push' || contains(github.event.head_commit.message, '[mail-recovery-20261201]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -37,33 +31,19 @@ jobs:
           python-version: "3.12"
           cache: pip
       - run: python -m pip install -r requirements.txt
-      - name: Recuperar resumen guardado solicitado, sin recalcular
-        if: ${{ (github.event_name == 'workflow_dispatch' && inputs.recover_stock) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[mail-recovery-20261201]')) }}
-        id: saved_mail
-        env:
-          REPORT_OWNER: ${{ github.repository_owner }}
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
-          EMAIL_SMTP_HOST: smtp.gmail.com
-          EMAIL_SMTP_PORT: "465"
-          EMAIL_SMTP_USE_SSL: "true"
-          EMAIL_SMTP_USERNAME: ${{ secrets.EMAIL_SMTP_USERNAME }}
-          EMAIL_SMTP_PASSWORD: ${{ secrets.EMAIL_SMTP_PASSWORD }}
-          EMAIL_SENDER: ${{ secrets.EMAIL_SMTP_USERNAME }}
-          EMAIL_SENDER_NAME: Stock Signal Lab
-        run: python -m scripts.send_saved_digest
       - name: Preparar datos e informe privados, sin correo ni modelos
         id: arena_data
         if: ${{ !cancelled() }}
         env:
           ARENA_DATA_OWNER: ${{ github.repository_owner }}
+          ARENA_CLOSE_CIRCUIT: 'true'
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
         run: python -m scripts.run_arena_data
       - name: Recuperar solo Arena con el informe verificado, sin reenviar Stock Signal Lab
         # If GitHub starts after the opening, send only a labelled saved status;
         # never fabricate decisions for an already-open session.
-        if: ${{ !cancelled() && steps.arena_data.conclusion == 'success' && (steps.arena_data.outputs.status == 'ready' || steps.arena_data.outputs.status == 'omitted_outside_execution_window') }}
+        if: ${{ !cancelled() && steps.arena_data.conclusion == 'success' && (steps.arena_data.outputs.status == 'ready' || steps.arena_data.outputs.status == 'status_only') }}
         env:
           ARENA_EXPECTED_SESSION: ${{ steps.arena_data.outputs.report_session }}
           ARENA_REPORT_ID: ${{ steps.arena_data.outputs.report_id }}

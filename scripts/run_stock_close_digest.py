@@ -1,0 +1,114 @@
+"""Independent scheduled delivery from saved, explicitly dated closes."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import os
+from zoneinfo import ZoneInfo
+
+import exchange_calendars
+import pandas as pd
+
+from src.alert_runner import _daily_digest_delivery_key
+from src.digest_schedule import daily_digest_session_date
+from src.hourly_market_schedule import DAILY_CLOSE_PUBLICATION_MARGIN
+from src.radar_review import RadarReview
+from src.saved_close_report import archive_saved_close_report, latest_completed_us_session
+from src.saved_digest_delivery import send_saved_close_digest
+from src.storage import GROUP_PORTFOLIO_OWNER, create_journal, load_supabase_config
+
+
+def closing_target(now):
+    clock = pd.Timestamp(now).tz_convert("UTC")
+    calendar = exchange_calendars.get_calendar("XNYS")
+    session = latest_completed_us_session(reference_time=clock)
+    close = calendar.session_close(session)
+    local = clock.tz_convert(ZoneInfo("Europe/Madrid"))
+    if clock < close + DAILY_CLOSE_PUBLICATION_MARGIN:
+        return "pending_publication", session, close
+    if (local.date() - close.tz_convert(ZoneInfo("Europe/Madrid")).date()).days > 1:
+        return "omitted_no_recent_session", session, close
+    return "due", session, close
+
+
+def deliver_owner(journal, group, *, now, sender=None):
+    state, session, close = closing_target(now)
+    if state != "due":
+        return state
+    preference = journal.get_alert_preferences()
+    if preference.owner != journal.owner:
+        raise ValueError("Wrong preference scope")
+    if not preference.enabled or not preference.email.strip():
+        return "omitted_disabled"
+    reservation = journal.get_daily_digest_status(_daily_digest_delivery_key(
+        journal.owner, preference.email, session))
+    if reservation is not None:
+        return "accepted_previously" if reservation == "sent" else "unconfirmed_not_retried"
+
+    review = RadarReview.from_checkpoint(journal.get_radar_review_checkpoint())
+    # Give a current, pending queue time to finish. With a sustained outage,
+    # allow a clearly partial digest later, but never claim an empty archive.
+    clock = pd.Timestamp(now)
+    if (clock < close + pd.Timedelta(hours=3) and review and review.pending
+            and review.mode == "analysis" and review.sessions
+            and session in review.sessions.values()):
+        return "pending_review"
+    archive = archive_saved_close_report(journal, reference_time=now, include_methods=True, stock_only=True)
+    if not archive.report_id:
+        return "omitted_empty_universe"
+    if archive.session != session:
+        raise ValueError("Stock report does not match the scheduled session")
+    anchor = daily_digest_session_date(now=now)
+    result = send_saved_close_digest(journal, report_id=archive.report_id, expected_session=session,
+        reference_time=now, sender=sender, scheduled=True, delayed=anchor is None or anchor.isoformat() != session,
+        group_journal=group if preference.include_group else None)
+    if result.status == "already_claimed":
+        return "accepted_previously" if result.ledger_status == "sent" else "unconfirmed_not_retried"
+    return {"sent": "smtp_accepted", "disabled": "omitted_disabled",
+            "uncertain": "unconfirmed_not_retried"}.get(result.status, result.status)
+
+
+def _record(status, session):
+    print(f"Stock Signal Lab · cierre {session} · estado={status}.")
+    path = os.getenv("GITHUB_STEP_SUMMARY")
+    if path:
+        with open(path, "a", encoding="utf-8") as output:
+            output.write(f"\nStock Signal Lab · cierre **{session}** · `{status}`. "
+                         "Aceptación SMTP no acredita recepción en bandeja.\n")
+
+
+def main():
+    clock = datetime.now(timezone.utc)
+    if (os.getenv("GITHUB_ACTIONS") != "true" or not os.getenv("GITHUB_REPOSITORY_OWNER")
+            or load_supabase_config() is None):
+        _record("omitted_unscoped", "N/D")
+        return 1
+    state, session, _ = closing_target(clock)
+    if state != "due":
+        _record(state, session)
+        return 0
+    try:
+        group = create_journal(GROUP_PORTFOLIO_OWNER)
+        preferences = group.list_enabled_alert_preferences()
+    except Exception as exc:
+        _record(f"pending_storage_{type(exc).__name__}", session)
+        return 1
+    if not preferences:
+        _record("omitted_no_enabled_recipients", session)
+    errors = 0
+    for preference in preferences:
+        try:
+            journal = create_journal(preference.owner)
+            if journal.owner != preference.owner or journal.owner == GROUP_PORTFOLIO_OWNER:
+                raise ValueError("Wrong owner scope")
+            status = deliver_owner(journal, group, now=clock)
+        except Exception as exc:
+            status = "pending_error_" + type(exc).__name__
+            errors += 1
+        else:
+            errors += status in {"accepted_unconfirmed", "unconfirmed_not_retried"}
+        _record(status, session)
+    return int(bool(errors))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

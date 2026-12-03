@@ -886,7 +886,9 @@ def normalize_analysis_snapshot(
         "sector": sector.strip(),
         "explanation": explanation.strip(),
         "note": _bounded_analysis_note(note),
-        "created_at": datetime.now().isoformat(timespec="seconds"),
+        # Closing verification compares observations to actual UTC exchange
+        # times. A naive local timestamp looks an hour in the future in Madrid.
+        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
 
 
@@ -2695,12 +2697,14 @@ class TradingJournal:
         normalized_digest_report(report)
         return report
 
-    def get_latest_daily_score_report(self) -> dict[str, object] | None:
+    def get_latest_daily_score_report(self, *, for_arena=False) -> dict[str, object] | None:
         """Read one sealed report, without rebuilding analysis or changing history."""
         with self._connect() as connection:
+            exclude = (" AND COALESCE(json_extract(report_json, '$.review_mode'),'')"
+                       " <> 'stock_close_digest'") if for_arena else ""
             row = connection.execute(
                 "SELECT owner,report_id,market_date,report_json FROM daily_score_reports "
-                "WHERE owner=? ORDER BY market_date DESC,created_at DESC,report_id DESC LIMIT 1",
+                "WHERE owner=?" + exclude + " ORDER BY market_date DESC,created_at DESC,report_id DESC LIMIT 1",
                 (self.owner,),
             ).fetchone()
         if row is None:
@@ -2726,6 +2730,15 @@ class TradingJournal:
                 (self.owner, key, session, identifier, datetime.now(timezone.utc).isoformat()),
             )
             return cursor.rowcount == 1
+
+    def get_daily_digest_status(self, delivery_key: str) -> str | None:
+        key = digest_identifier(delivery_key)
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT status FROM daily_digest_deliveries WHERE owner=? AND delivery_key=?",
+                (self.owner, key),
+            ).fetchone()
+        return str(row["status"]) if row else None
 
     def finish_daily_digest(self, delivery_key: str, status: str, error_type: str = "") -> None:
         key = digest_identifier(delivery_key)

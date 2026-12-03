@@ -11,7 +11,8 @@ import sys
 from threading import RLock
 
 RUNTIME_COMPAT_VERSION = "arena-universe-runtime-v3"
-JOURNAL_RESOURCE_VERSION = "arena-universe-policy-v1"
+RADAR_CLOSE_RUNTIME_VERSION = "radar-pause-runtime-v1"
+JOURNAL_RESOURCE_VERSION = "radar-close-storage-v1"
 
 # Keep one lock for concurrent app reruns, including when this module itself
 # was reloaded during a deployment.
@@ -50,6 +51,9 @@ _SIGNATURES = {
 _KEYWORD_CONTRACTS = (
     ("src.arena_data_quality", "arena_report_authorized", "universe_policy"),
     ("src.daily_digest", "build_daily_score_report", "arena_universe_policy"),
+    ("src.daily_digest", "build_daily_score_report", "include_methods"),
+    ("src.saved_close_report", "archive_saved_close_report", "stock_only"),
+    ("src.data_loader", "_download_yahoo_chart_prices", "defer_invalid_adjustments"),
     ("src.alert_runner", "run_daily_alerts", "analysis_only"),
 )
 _FUNCTIONS = {
@@ -59,7 +63,8 @@ _FUNCTIONS = {
     "src.arena_universe_policy": ("normalize_arena_universe_policy",),
     "src.arena_universe": ("resolve_arena_universe", "read_arena_universe_policy"),
     "src.daily_digest": ("daily_score_reading", "daily_score_coverage", "daily_score_sort_key", "daily_score_overview"),
-    "src.daily_digest_ui": ("daily_score_reading", "daily_score_coverage", "daily_score_sort_key", "daily_score_overview"),
+    "src.daily_digest_ui": ("daily_score_reading", "daily_score_coverage", "daily_score_sort_key",
+                            "daily_score_overview", "render_methods_sections"),
 }
 _BINDINGS = (
     ("src.arena_data_quality", "is_isin_identifier", "src.instruments"),
@@ -147,6 +152,8 @@ def _takes_keyword(function, name: str) -> bool:
 def _radar_journal_contract(cls) -> bool:
     return (
         callable(getattr(cls, "get_radar_review_checkpoint", None))
+        and callable(getattr(cls, "get_daily_digest_status", None))
+        and _takes_keyword(getattr(cls, "get_latest_daily_score_report", None), "for_arena")
         and callable(getattr(cls, "get_arena_universe_policy", None))
         and _takes_keyword(getattr(cls, "set_arena_universe_policy", None), "owner_consent")
         and _takes_keyword(getattr(cls, "save_radar_review_checkpoint", None), "expected_revision")
@@ -187,9 +194,14 @@ def prepare_radar_runtime() -> tuple[str, ...]:
         repair("src.session_journal", lambda m: (
             "get_radar_review_checkpoint" not in getattr(m, "_UNCACHED_READ_METHODS", ())
             or "get_arena_universe_policy" not in getattr(m, "_UNCACHED_READ_METHODS", ())
+            or "save_radar_review_checkpoint" not in getattr(m, "_UNCACHED_IO_METHODS", ())
+        ))
+        repair("src.radar_review", lambda m: not callable(
+            getattr(getattr(m, "RadarReview", None), "pause", None)
         ))
         repair("src.hourly_market_schedule", lambda m: (
             getattr(m, "RADAR_CLOSE_CONTRACT_VERSION", "") != "radar-close-v1"
+            or getattr(m, "PUBLICATION_GAP_CONTRACT_VERSION", "") != "publication-gap-v1"
         ))
         repair("src.market_cache_ui", lambda m: (
             getattr(m, "MARKET_CACHE_UI_VERSION", "") != "radar-session-provenance-v1"

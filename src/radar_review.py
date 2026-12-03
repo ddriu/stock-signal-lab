@@ -21,13 +21,14 @@ _LEASE = timedelta(minutes=5)
 _TICKER = re.compile(r"[A-Z0-9_^.=:/-]{1,64}\Z")
 _TOKEN = re.compile(r"[a-f0-9]{32}\Z")
 _HASH = re.compile(r"[a-f0-9]{64}\Z")
-OUTCOMES = frozenset({"complete", "partial", "no_data", "stale", "not_saved"})
+OUTCOMES = frozenset({"complete", "partial", "no_data", "stale", "not_saved", "price_only"})
 FUNDAMENTALS = frozenset({"complete", "partial", "error", "pending"})
 DIAGNOSTICS = frozenset({
     "stale_close", "invalid_ohlc", "currency_mismatch", "unverified_session_labels",
     "unsupported_market", "missing_completed_close", "provider_unavailable",
     "analysis_unavailable", "fundamentals_incomplete", "reference_unavailable",
     "analysis_partial", "storage_failed", "adjustment_unverified", "currency_unverified", "invalid_date_labels", "instrument_mismatch", "no_data",
+    "provider_timeout", "provider_busy",
 })
 BATCH_SIZE = 6
 
@@ -65,6 +66,8 @@ class RadarOutcome:
             raise ValueError("Una lectura guardada necesita la fecha del cierre.")
         if self.status == "complete" and self.fundamentals != "complete":
             raise ValueError("Una lectura completa necesita fundamentales completos.")
+        if self.status == "price_only" and not self.price_verified:
+            raise ValueError("Un cierre guardado necesita validación de precio.")
         if self.snapshot_id is not None and self.status not in {"complete", "partial"}:
             raise ValueError("No se puede acreditar un resultado no guardado.")
 
@@ -79,11 +82,17 @@ class RadarReview:
     outcomes: Mapping[str, RadarOutcome]
     worker: str | None = None
     lease_until: datetime | None = None
+    mode: str = "analysis"
+    sessions: Mapping[str, str | None] | None = None
+    paused: bool = False
+    paused_at: datetime | None = None
 
     @classmethod
-    def start(cls, tickers, context: str, now: datetime, *, revision: int = 1):
+    def start(cls, tickers, context: str, now: datetime, *, revision: int = 1,
+              mode: str = "analysis", sessions=None, outcomes=None):
         normalized = tuple(merge_analysis_ticker_sources(tickers))
-        return cls(revision, uuid4().hex, _utc(now), context, normalized, {})
+        return cls(revision, uuid4().hex, _utc(now), context, normalized, outcomes or {},
+                   mode=mode, sessions=sessions)
 
     def __post_init__(self) -> None:
         if type(self.revision) is not int or self.revision <= 0:
@@ -105,6 +114,18 @@ class RadarReview:
             if not _TOKEN.fullmatch(self.worker):
                 raise ValueError("Identidad de ejecución inválida.")
             _utc(self.lease_until)
+        if self.mode not in {"analysis", "prices"} or (self.mode == "prices" and self.sessions is None):
+            raise ValueError("Modo de revisión inválido.")
+        if self.sessions is not None and (
+            set(self.sessions) != set(self.tickers)
+            or any(value is not None and date.fromisoformat(value).isoformat() != value
+                   for value in self.sessions.values())
+        ):
+            raise ValueError("Sesiones de revisión inválidas.")
+        if type(self.paused) is not bool or (self.paused_at is not None and not self.paused):
+            raise ValueError("Pausa de revisión inválida.")
+        if self.paused_at is not None:
+            _utc(self.paused_at)
 
     @classmethod
     def from_checkpoint(cls, payload: dict | None) -> RadarReview | None:
@@ -118,18 +139,25 @@ class RadarReview:
                 payload["context"], tuple(payload["tickers"]),
                 {ticker: RadarOutcome(**value) for ticker, value in payload["outcomes"].items()},
                 payload.get("worker"), _utc(payload["lease_until"]) if payload.get("lease_until") else None,
+                payload.get("mode", "analysis"), payload.get("sessions"),
+                payload.get("paused", False), _utc(payload["paused_at"]) if payload.get("paused_at") else None,
             )
         except (TypeError, ValueError, AttributeError, KeyError, OverflowError) as exc:
             raise ValueError("No se pudo validar el progreso guardado del Radar.") from exc
 
     def checkpoint(self) -> dict:
-        return {
+        payload = {
             "version": 1, "revision": self.revision, "run_id": self.run_id,
             "started_at": self.started_at.isoformat(), "context": self.context,
             "tickers": list(self.tickers),
             "outcomes": {ticker: asdict(value) for ticker, value in self.outcomes.items()},
             "worker": self.worker, "lease_until": self.lease_until.isoformat() if self.lease_until else None,
         }
+        if self.sessions is not None:
+            payload.update(mode=self.mode, sessions=dict(self.sessions))
+        if self.paused:
+            payload.update(paused=True, paused_at=self.paused_at.isoformat() if self.paused_at else None)
+        return payload
 
     @property
     def pending(self) -> tuple[str, ...]:
@@ -137,10 +165,11 @@ class RadarReview:
 
     @property
     def retryable(self) -> tuple[str, ...]:
-        return tuple(ticker for ticker, result in self.outcomes.items() if result.status != "complete")
+        return tuple(ticker for ticker, result in self.outcomes.items()
+                     if result.status not in {"complete", "price_only"})
 
     def compatible(self, context: str, now: datetime) -> bool:
-        return self.context == context and (
+        return self.context == context and (self.sessions is not None or
             self.started_at.astimezone(_MADRID).date() == _utc(now).astimezone(_MADRID).date()
         )
 
@@ -148,7 +177,7 @@ class RadarReview:
         return bool(self.worker != worker and self.lease_until and self.lease_until > _utc(now))
 
     def claim(self, worker: str, now: datetime) -> RadarReview:
-        if not self.pending or self.busy(now, worker):
+        if self.paused or not self.pending or self.busy(now, worker):
             raise ValueError("No se puede reservar este bloque de revisión.")
         return replace(self, revision=self.revision + 1, worker=worker, lease_until=_utc(now) + _LEASE)
 
@@ -169,8 +198,22 @@ class RadarReview:
             raise ValueError("No se puede reintentar esta revisión ahora.")
         return replace(
             self, revision=self.revision + 1, worker=None, lease_until=None,
-            outcomes={ticker: result for ticker, result in self.outcomes.items() if result.status == "complete"},
+            outcomes={ticker: result for ticker, result in self.outcomes.items()
+                      if result.status in {"complete", "price_only"}},
         )
+
+    def pause(self, now: datetime) -> RadarReview:
+        if self.paused or not self.pending:
+            return self
+        # Keep the lease until its worker releases it. A paused queue must not
+        # let a second worker overlap one still returning from a provider.
+        return replace(self, revision=self.revision + 1, paused=True, paused_at=_utc(now))
+
+    def resume(self, now: datetime) -> RadarReview:
+        if not self.paused or self.busy(now):
+            raise ValueError("La revisión no está lista para reanudarse.")
+        return replace(self, revision=self.revision + 1, paused=False, paused_at=None,
+                       worker=None, lease_until=None)
 
     @property
     def saved_readings(self) -> dict[str, tuple[str, str]]:

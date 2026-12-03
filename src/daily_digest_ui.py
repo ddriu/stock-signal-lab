@@ -13,6 +13,7 @@ from src.daily_digest import (
     daily_score_sort_key, seal_daily_score_report, virtual_tracking_lines,
 )
 from src.analysis_data_quality import METRIC_NAMES
+from src.digest_methods import method_display_score, method_sections
 from src.instruments import resolve_analysis_ticker, resolve_company_name
 from src.portfolio_snapshot import latest_portfolio_snapshot
 
@@ -99,6 +100,33 @@ def _history(row: dict[str, object]) -> pd.DataFrame:
     ])
 
 
+def render_methods_sections(rows) -> None:
+    """Same method rules and coverage as the email, without its excerpt limit."""
+    for section in method_sections(rows):
+        st.markdown(f"#### {section['title']}")
+        st.caption(section["coverage"])
+        def table(items, *, limit=None):
+            st.dataframe(pd.DataFrame([
+                {"Ticker": item["ticker"], "Cierre": _display_day(item["session"]),
+                 "Calidad / valoración / riesgo" if section["key"] == "thesis" else "Nota": method_display_score(item),
+                 "Lectura": item["reading"], "Motivo": item["reason"],
+                 "Datos": "Verificados" if item["verified"] else "Pendientes"}
+                for item in (items if limit is None else items[:limit])
+            ]), hide_index=True, width="stretch")
+        featured = section["featured"]
+        if featured:
+            table(featured, limit=5)
+            if len(featured) > 5:
+                with st.expander(f"Ver las {len(featured)} lecturas de {section['title']}"):
+                    table(featured)
+        if section["pending"]:
+            with st.expander(f"Señales fuertes pendientes de verificar ({len(section['pending'])})"):
+                table(section["pending"])
+        if section["held"]:
+            with st.expander(f"En cartera ({len(section['held'])}) · seguimiento, no nueva entrada"):
+                table(section["held"])
+
+
 def render_daily_score_page(journal: object, *, report_id: str | None = None) -> None:
     st.subheader("Resumen diario")
     st.write("Primero tu cartera y después las posibles entradas. La señal del motor y la verificación de sus datos son dos cosas distintas; ninguna ejecuta una compra o una venta.")
@@ -111,6 +139,8 @@ def render_daily_score_page(journal: object, *, report_id: str | None = None) ->
         st.warning("Este informe no existe o no está disponible para tu usuario. No se mostrará otra versión como si fuera la del correo.")
         return
     st.caption(f"Precios y señales guardados: {report.get('as_of') or 'sin sesión guardada'}. Consulta de solo lectura; no son cotizaciones en tiempo real.")
+    if any(isinstance(row, Mapping) and "methods" in row for row in report.get("rows", [])):
+        render_methods_sections(report["rows"])
     universe = report.get("arena_universe")
     if isinstance(universe, Mapping) and universe.get("mode") == "verified_only":
         st.info(f"Arena · sólo verificadas: {universe.get('valid_count', 0)} valores con evidencia "

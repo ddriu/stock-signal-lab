@@ -121,5 +121,6 @@ def test_workflow_preserves_daily_schedule_and_adds_bounded_recovery():
     workflow = (Path(__file__).parents[1] / ".github/workflows/daily-alerts.yml").read_text()
     assert 'cron: "0 23 * * 1-5"' in workflow
     assert 'cron: "17 1 * * 2-6"' in workflow
-    assert workflow.count('timezone: "Europe/Madrid"') == 2
+    assert workflow.count('timezone: "Europe/Madrid"') == 4
+    assert 'cron: "53 22 * * 1-5"' in workflow
     assert "cancel-in-progress: false" in workflow

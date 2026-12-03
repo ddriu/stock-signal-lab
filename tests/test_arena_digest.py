@@ -263,9 +263,36 @@ def test_confirmation_http_failure_does_not_erase_send_or_repeat_smtp(mail_case)
     with pytest.raises(arena_mail.ArenaDigestError) as failure:
         arena_mail.send_arena_digest(expected_session=REPORT_DAY)
     assert_private_error(failure, phase="confirm", code="http_error", http_status=502)
+    assert failure.value.smtp_accepted is True
     assert len(mail_case.messages) == 1 and len(mail_case.posts) == 3
     mail_case.prepare = response({"status": "accepted"})
     arena_mail.send_arena_digest(expected_session=REPORT_DAY)
+    assert len(mail_case.messages) == 1
+
+
+def test_arena_prepared_email_is_not_sent_if_opening_passes_during_prepare(mail_case, monkeypatch):
+    post = arena_mail.requests.post
+    def prepare_crosses_open(url, **kwargs):
+        response = post(url, **kwargs)
+        if kwargs["json"].get("action") == "prepare":
+            mail_case.now = datetime(2026, 11, 13, 14, 31, tzinfo=timezone.utc)
+        return response
+    monkeypatch.setattr(arena_mail.requests, "post", prepare_crosses_open)
+    assert arena_mail.send_arena_digest(expected_session=REPORT_DAY) == "omitted_opened_after_prepare"
+    assert not mail_case.messages
+    assert [request["json"].get("action") for _, request in mail_case.posts] == [None, "prepare"]
+
+
+def test_arena_cli_reports_smtp_accepted_without_ack_and_does_not_send_twice(mail_case, monkeypatch, capsys):
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
+    monkeypatch.delenv("ARENA_EXPECTED_SESSION", raising=False)
+    mail_case.confirm = response({"error": PRIVATE_MARKER}, status=502)
+    assert arena_mail.main() == 1
+    assert "estado=accepted_unconfirmed" in capsys.readouterr().out
+    # Model the persisted remote reservation being returned in the retry.
+    mail_case.prepare = response({"status": "reserved"})
+    assert arena_mail.main() == 1
+    assert "estado=unconfirmed_not_retried" in capsys.readouterr().out
     assert len(mail_case.messages) == 1
 
 
@@ -393,8 +420,8 @@ def test_arena_cli_recovers_after_stock_window_before_next_open(monkeypatch, mai
 def test_daily_workflow_archive_only_recovery_never_runs_arena_or_its_mail():
     from pathlib import Path
     workflow = (Path(__file__).parents[1] / ".github/workflows/daily-alerts.yml").read_text()
-    assert "steps.stock.outputs.status != 'omitted_outside_window'" in workflow
-    assert "!cancelled() && steps.stock.conclusion == 'success'" in workflow
+    assert "python -m scripts.run_stock_close_digest" in workflow
+    assert "scripts.send_arena_digest" not in workflow
 
 
 @pytest.mark.parametrize(("message", "code"), [
@@ -518,16 +545,18 @@ def test_recovery_of_already_accepted_mail_is_not_a_second_send(monkeypatch, mai
     assert "already_accepted" in summary.read_text()
 
 
-def test_recovery_workflow_is_arena_only_and_shares_delivery_lock():
+def test_recovery_workflow_is_arena_only_with_a_separate_delivery_lock():
     from pathlib import Path
     workflow = (Path(__file__).parents[1] / ".github/workflows/arena-mail-recovery.yml").read_text()
     assert 'cron: "35 7 * * 1-5"' in workflow
     assert 'cron: "35 10 * * 1-5"' in workflow
-    assert "group: stock-signal-lab-daily-alerts" in workflow
+    assert "group: stock-signal-lab-arena-close-mail" in workflow
     assert "cancel-in-progress: false" in workflow
     assert "python -m scripts.send_arena_digest" in workflow
     assert "scripts.run_alerts" not in workflow
     assert "MODEL_RESULTS_ENABLED" not in workflow
+    assert "scripts.send_saved_digest" not in workflow
+    assert "  push:" not in workflow
 
 
 def test_unverified_report_never_reads_mail_credentials_or_calls_arena(mail_case):

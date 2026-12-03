@@ -71,7 +71,7 @@ def test_reuses_reads_across_proxy_bindings_in_one_session():
     assert session_journal(journal, state).backend_name == "Synthetic"
 
 
-def test_radar_checkpoint_reads_are_uncached_without_invalidating_other_reads():
+def test_radar_checkpoint_io_is_uncached_without_invalidating_other_reads():
     journal, state = Journal(), {}
     proxy = session_journal(journal, state)
     proxy.list_operations()
@@ -86,8 +86,18 @@ def test_radar_checkpoint_reads_are_uncached_without_invalidating_other_reads():
     journal.fail_reads = False
     assert proxy.save_radar_review_checkpoint({"revision": 3}, expected_revision=2)
     proxy.list_operations()
-    assert journal.calls["list_operations"] == 2
-    assert state["_view_data_revision"] == 1
+    assert journal.calls["list_operations"] == 1
+    assert "_view_data_revision" not in state
+
+
+def test_radar_checkpoint_release_can_survive_streamlit_interrupting_session_state():
+    class CancelledSession(dict):
+        def get(self, *_args, **_kwargs):
+            pytest.fail("Releasing a paused Radar lease must not consult Streamlit state")
+
+    proxy = session_journal(Journal(), CancelledSession())
+    assert proxy.save_radar_review_checkpoint({"revision": 2}, expected_revision=1)
+    assert proxy.get_radar_review_checkpoint() == {"revision": 1}
 
 
 def test_private_and_group_owners_coexist_but_never_share_reads():

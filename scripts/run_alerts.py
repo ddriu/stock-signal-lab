@@ -78,7 +78,7 @@ def _archive_delayed_report() -> bool:
         print(f"Recuperación del cierre: correo_guardado={delivery.status}. "
               "No se repiten intentos registrados ni se activa Arena.")
         _stage_output(saved_delivery_status=delivery.status)
-        return delivery.status in {"sent", "already_claimed", "disabled"}
+        return delivery.status in {"sent", "already_claimed", "disabled", "pending_data"}
     return True
 
 

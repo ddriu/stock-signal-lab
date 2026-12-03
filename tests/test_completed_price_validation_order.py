@@ -84,6 +84,17 @@ def test_recently_closed_bar_remains_excluded_until_publication_margin(monkeypat
     assert result.index[-1] == pd.Timestamp("2026-11-23")
 
 
+def test_empty_provider_close_is_a_publication_gap_not_an_adjustment_failure(monkeypatch):
+    raw = bars()
+    raw.loc["2026-11-24", :] = np.nan
+    calls = install_sources(monkeypatch, raw)
+    assert download(clock="2026-11-24T21:10:00Z").index[-1] == pd.Timestamp("2026-11-23")
+    assert calls == ["yahoo_direct"]
+    with pytest.raises(data_loader.DataDownloadError) as failed:
+        download(clock="2026-11-24T21:21:00Z")
+    assert failed.value.code == "missing_completed_close"
+
+
 def test_same_invalid_bar_is_rejected_once_its_session_is_completed(monkeypatch):
     raw = bars()
     raw.loc["2026-11-24", "open"] = 105.

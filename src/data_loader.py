@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from io import StringIO
 import math
+from threading import Lock
 from typing import Callable
 from urllib.parse import quote
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -27,6 +28,10 @@ FUNDAMENTAL_SNAPSHOT_VERSION = "dated_statement_fallback_v2"
 PRICE_VALIDATION_VERSION = "completed-session-ohlc-order-v1"
 STOOQ_DAILY_URL = "https://stooq.com/q/d/l/"
 YAHOO_CHART_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
+# yfinance versions within our supported range can share download scratch
+# state. Only its fallback uses this lock; independent Chart requests remain
+# concurrent and the Radar caller still bounds its own wait.
+_YFINANCE_DOWNLOAD_LOCK = Lock()
 STOOQ_SUFFIXES = {
     "AS": "NL",
     "L": "UK",
@@ -432,6 +437,7 @@ def _download_yahoo_chart_prices(
     end_ts: pd.Timestamp,
     *,
     auto_adjust: bool,
+    defer_invalid_adjustments: bool = False,
 ) -> pd.DataFrame:
     """Consulta el endpoint de gráficos de Yahoo sin depender de cookies.
 
@@ -484,14 +490,24 @@ def _download_yahoo_chart_prices(
 
         adjusted = indicators.get("adjclose") or []
         adjusted_values = adjusted[0].get("adjclose") if adjusted else None
+        prices = ["Open", "High", "Low", "Close"]
+        missing = frame[prices].isna().all(axis=1)
+        if missing.any():
+            frame.attrs["empty_yahoo_sessions"] = frame.index[missing].strftime("%Y-%m-%d").tolist()
         if auto_adjust:
             if adjusted_values is None or len(adjusted_values) != len(frame):
                 raise DataDownloadError("Missing adjusted daily closes", code="adjustment_unverified")
             adjusted_close = pd.Series(adjusted_values, index=frame.index, dtype=float)
-            ratio = adjusted_close.div(frame["Close"])
-            if not ratio.map(lambda value: math.isfinite(value) and value > 0).all():
-                raise DataDownloadError("Invalid adjustment factors", code="adjustment_unverified")
-            for column in ("Open", "High", "Low", "Close"):
+            ratio = adjusted_close.div(pd.to_numeric(frame["Close"], errors="coerce"))
+            valid = ratio.map(lambda value: math.isfinite(value) and value > 0)
+            if not valid.all():
+                if not defer_invalid_adjustments:
+                    raise DataDownloadError("Invalid adjustment factors", code="adjustment_unverified")
+                # Preserve the invalid rows so the completed-session validator
+                # can distinguish an unpublished candle from invalid history.
+                frame.attrs["invalid_adjusted_sessions"] = frame.index[~valid].strftime("%Y-%m-%d").tolist()
+                ratio = ratio.where(valid)
+            for column in prices:
                 frame[column] = pd.to_numeric(frame[column], errors="coerce") * ratio
         frame.attrs["provider"] = "Yahoo Finance (conexión directa)"
         frame.attrs["quote_currency"] = str(metadata.get("currency") or "").strip()
@@ -529,15 +545,16 @@ def download_prices(
         raise ValueError("La fecha inicial debe ser anterior a la final.")
 
     def primary():
-        frame = yf.download(
-            symbol,
-            start=start_ts.date().isoformat(),
-            end=(end_ts + timedelta(days=1)).date().isoformat(),
-            auto_adjust=auto_adjust,
-            progress=False,
-            actions=False,
-            threads=False,
-        )
+        with _YFINANCE_DOWNLOAD_LOCK:
+            frame = yf.download(
+                symbol,
+                start=start_ts.date().isoformat(),
+                end=(end_ts + timedelta(days=1)).date().isoformat(),
+                auto_adjust=auto_adjust,
+                progress=False,
+                actions=False,
+                threads=False,
+            )
         if isinstance(frame, pd.DataFrame):
             frame.attrs.update(provider="Yahoo Finance", auto_adjust=bool(auto_adjust),
                                adjustment_status="provider_confirmed",
@@ -548,7 +565,8 @@ def download_prices(
     sources = (
         ("Yahoo Finance", primary),
         ("Yahoo Finance (conexión directa)", lambda: _download_yahoo_chart_prices(
-            symbol, start_ts, end_ts, auto_adjust=auto_adjust)),
+            symbol, start_ts, end_ts, auto_adjust=auto_adjust,
+            defer_invalid_adjustments=validator is not None)),
         ("Stooq", lambda: _download_stooq_prices(symbol, start_ts, end_ts)),
     )
     if prefer_metadata:
@@ -605,6 +623,8 @@ def download_prices(
         "stale_close", "adjustment_unverified", "unverified_session_labels", "unsupported_market",
         "missing_completed_close", "no_data",
     ) if value in codes), "download_unavailable")
+    if prefer_metadata and attempts and attempts[0]["code"] == "missing_completed_close":
+        code = "missing_completed_close"
     raise DataDownloadError(
         f"No encontramos precios validados para {symbol} en ese periodo. "
         "Busca la empresa por nombre o comprueba el ticker y su mercado.",

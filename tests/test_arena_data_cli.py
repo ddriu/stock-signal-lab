@@ -90,6 +90,26 @@ def test_already_open_round_never_loads_owner_data(deployment, monkeypatch):
     assert deployment == [{"status": "omitted_outside_execution_window"}]
 
 
+@pytest.mark.parametrize(("clock", "status"), [
+    ("2026-11-24T13:59:00+00:00", "ready"),
+    ("2026-11-24T14:31:00+00:00", "status_only"),
+])
+def test_new_arena_job_reuses_exact_verified_report_without_provider_recalculation(
+    deployment, monkeypatch, clock, status,
+):
+    monkeypatch.setenv("ARENA_CLOSE_CIRCUIT", "true")
+    report = {"as_of": "2026-11-23", "review_mode": "saved_close_archive",
+              "report_id": "a" * 64, "arena_quality": {"favorite_tickers": ["SYNTH"]}}
+    monkeypatch.setattr(cli, "create_journal", lambda _: SimpleNamespace(owner="synthetic-owner",
+        get_latest_daily_score_report=lambda *, for_arena: report if for_arena else None,
+        list_favorites=lambda: pd.DataFrame({"ticker": ["SYNTH"]})))
+    monkeypatch.setattr(cli, "arena_report_authorized", lambda *_a, **_k: True)
+    monkeypatch.setattr(cli, "run_daily_alerts", lambda **_: pytest.fail("No duplicate provider loop"))
+    monkeypatch.setattr(cli, "archive_saved_close_report", lambda *_a, **_k: pytest.fail("No replacement archive"))
+    assert cli.main(now=datetime.fromisoformat(clock)) == 0
+    assert deployment == [{"status": status, "report_session": "2026-11-23", "report_id": "a" * 64}]
+
+
 @pytest.mark.parametrize("report", [None,
     {"as_of": "2026-11-20", "review_mode": "saved_close_archive", "report_id": "a" * 64},
     {"as_of": "2026-11-23", "review_mode": "manual_preview", "report_id": "a" * 64},

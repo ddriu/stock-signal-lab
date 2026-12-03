@@ -25,10 +25,12 @@ class SavedDigestDeliveryResult:
     report_id: str
     smtp_accepted: bool = False
     error_type: str = ""
+    ledger_status: str | None = None
 
 
 def send_saved_close_digest(journal, *, report_id: str, expected_session: str,
-                           reference_time=None, sender=None) -> SavedDigestDeliveryResult:
+                           reference_time=None, sender=None, scheduled=False,
+                           delayed=True, group_journal=None) -> SavedDigestDeliveryResult:
     """Send only the exact, latest completed archived close to its enabled owner.
 
     No recipient override, owner enumeration, provider request, model call,
@@ -53,27 +55,47 @@ def send_saved_close_digest(journal, *, report_id: str, expected_session: str,
     stored_id, stored_session, _ = normalized_digest_report(report)
     archive = report.get("saved_close_report")
     if (stored_id != identifier or stored_session != session
-            or report.get("review_mode") != "saved_close_archive"
+            or report.get("review_mode") not in {"saved_close_archive", "stock_close_digest"}
             or not isinstance(archive, dict) or archive.get("session") != session
             or archive.get("source") != "persisted_analysis_snapshots"):
         raise ValueError("El informe guardado no acredita el cierre solicitado.")
     # Partial coverage stays visible, but an entirely empty/stale saved review
     # must not be sent as zero opportunities or as an updated report.
-    if not any(isinstance(row, dict) and row.get("session") == session
-               and row.get("snapshot_id") for row in report.get("rows", [])):
-        raise ValueError("El informe no contiene observaciones del cierre solicitado.")
+    rows = report.get("rows", [])
+    if not any(isinstance(row, dict) and row.get("session") == session and row.get("snapshot_id")
+               and (not scheduled or any(method.get("verified") is True
+                    for method in (row.get("methods") or {}).values())) for row in rows):
+        return SavedDigestDeliveryResult("pending_data", session, identifier)
     subject, plain, html = render_daily_score_email(report,
         app_url=f"https://stock-signal-lab-ddriu.streamlit.app/?digest={identifier}")
-    notice = (f"Entrega retrasada del cierre {session}. Se recupera el informe guardado; "
-              "no es una señal de entrada actual ni confirma cotizaciones de hoy. "
-              "No se han vuelto a consultar proveedores ni se ejecutan operaciones.")
-    if preference.include_group:
+    notice = ((f"Entrega retrasada del cierre {session}. Se recupera el informe guardado; "
+               "no es una señal de entrada actual ni confirma cotizaciones de hoy. "
+               "No se han vuelto a consultar proveedores ni se ejecutan operaciones.") if delayed else
+              f"Resumen del cierre {session}. Cada mercado conserva su fecha de cierre; no son cotizaciones en vivo.")
+    if preference.include_group and group_journal is not None:
+        from src.digest_methods import methods_email
+        from src.saved_close_report import read_group_closing_rows
+
+        group_title = "Comparación de grupo · datos guardados aparte del informe personal"
+        try:
+            group_rows = read_group_closing_rows(group_journal, reference_time=reference_time,
+                exclude={row.get("ticker") for row in rows if isinstance(row, dict)})
+            group_lines, group_blocks = methods_email(group_rows) if group_rows else (
+                ["Sin valores adicionales del grupo."], ["<p>Sin valores adicionales del grupo.</p>"])
+        except Exception:
+            group_lines, group_blocks = (["Datos del grupo pendientes; se conserva el informe personal."],
+                                         ["<p>Datos del grupo pendientes; se conserva el informe personal.</p>"])
+        plain += "\n\n" + group_title + "\n" + "\n".join(group_lines)
+        group_html = f"<h2 style='font-size:17px'>{escape(group_title)}</h2>" + "".join(group_blocks)
+        html = html.replace("</body>", group_html + "</body>", 1)
+    elif preference.include_group:
         # The saved archive is owner-personal. Preserve the preference and be
         # explicit about this recovery's scope instead of reading other users.
         notice += (" Alcance de esta recuperación: tus favoritas y cartera personales. "
                    "La comparación de grupo solicitada no se ha regenerado; "
                    "este correo no confirma su actualización. Tu configuración de grupo no cambia.")
-    subject += " · entrega retrasada"
+    if delayed:
+        subject += " · entrega retrasada"
     plain = notice + "\n\n" + plain
     # Put the notice at the top even for clients that collapse the subject.
     marker = html.lower().find("<body")
@@ -91,7 +113,8 @@ def send_saved_close_digest(journal, *, report_id: str, expected_session: str,
         transport = lambda *args: send_email(*args, config=config)
     key = _daily_digest_delivery_key(owner, preference.email, session)
     if not journal.claim_daily_digest(key, session, identifier):
-        return SavedDigestDeliveryResult("already_claimed", session, identifier)
+        return SavedDigestDeliveryResult("already_claimed", session, identifier, ledger_status=(
+            journal.get_daily_digest_status(key) if scheduled else None))
 
     error_type = ""
     try:
@@ -103,6 +126,8 @@ def send_saved_close_digest(journal, *, report_id: str, expected_session: str,
     status = "sent" if accepted else "uncertain"
     try:
         journal.finish_daily_digest(key, status, error_type=error_type)
+        if scheduled and journal.get_daily_digest_status(key) != status:
+            raise RuntimeError("No se ha podido confirmar el registro del envío.")
     except Exception as exc:
         return SavedDigestDeliveryResult("accepted_unconfirmed" if accepted else "uncertain",
             session, identifier, accepted, type(exc).__name__)

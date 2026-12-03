@@ -24,6 +24,7 @@ import pandas as pd
 
 HOURLY_MARKET_SCHEDULE_VERSION = "exchange-hourly-completed-daily-v1"
 RADAR_CLOSE_CONTRACT_VERSION = "radar-close-v1"
+PUBLICATION_GAP_CONTRACT_VERSION = "publication-gap-v1"
 REFRESH_INTERVAL = pd.Timedelta(hours=1)
 FINAL_REFRESH_WINDOW = pd.Timedelta(minutes=90)
 DAILY_CLOSE_PUBLICATION_MARGIN = pd.Timedelta(minutes=20)
@@ -240,13 +241,21 @@ def validated_completed_daily_prices(ticker: str, frame: pd.DataFrame, *, now: o
         opened, high, low, close, volume = checked.loc[:, list(required)].to_numpy(dtype=float).T
     except (TypeError, ValueError, OverflowError):
         reject("invalid_ohlc", "el histórico contiene valores no numéricos.")
+    expected = diagnosis.get("latest_completed_session")
+    latest = checked.index[-1].date().isoformat()
+    empty_sessions = checked.attrs.get("empty_yahoo_sessions") or ()
+    if (latest == expected and (latest in empty_sessions or
+            np.isnan([opened[-1], high[-1], low[-1], close[-1], volume[-1]]).all())):
+        reject("missing_completed_close", "la fuente todavía no ha publicado el último cierre.")
+    rejected_adjustments = set(checked.attrs.get("invalid_adjusted_sessions") or ())
+    if rejected_adjustments.intersection(checked.index.strftime("%Y-%m-%d")):
+        reject("adjustment_unverified", "el ajuste de una sesión histórica no está verificado.")
     if (not np.isfinite([opened, high, low, close, volume]).all()
             or (np.minimum.reduce([opened, high, low, close]) <= 0).any()
             or (volume < 0).any() or (high < np.maximum(opened, close)).any()
             or (low > np.minimum(opened, close)).any() or (high < low).any()):
         reject("invalid_ohlc", "el histórico contiene precios no válidos.")
-    expected = diagnosis.get("latest_completed_session")
-    if checked.index[-1].date().isoformat() != expected:
+    if latest != expected:
         reject("stale_close", "la fuente solo devolvió un cierre anterior al último cierre confirmado.")
     if require_currency:
         # Callers may supply an explicit listing-currency observation; neither

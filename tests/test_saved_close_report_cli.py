@@ -62,11 +62,12 @@ def test_archive_failure_is_visible_without_provider_details_or_mail(monkeypatch
     assert "PRIVATE_BACKEND_TOKEN_OR_BODY" not in output.out + output.err
 
 
-def test_workflow_declares_only_repository_scoped_report_recovery():
+def test_workflow_has_an_independent_persisted_stock_close_runner():
     from pathlib import Path
     workflow = (Path(__file__).parents[1] / ".github/workflows/daily-alerts.yml").read_text()
-    assert "REPORT_OWNER: ${{ github.repository_owner }}" in workflow
-    assert "steps.stock.outputs.status != 'omitted_outside_window'" in workflow
+    assert "scripts.run_stock_close_digest" in workflow
+    assert "scripts.send_arena_digest" not in workflow
+    assert "  push:" not in workflow
 
 
 def test_enabled_late_catchup_delivers_exact_archived_id_without_normal_runner(monkeypatch, capsys):

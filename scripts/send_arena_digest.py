@@ -29,6 +29,7 @@ class ArenaDigestError(RuntimeError):
 
     def __init__(self, phase, code, http_status=None):
         self.phase, self.code, self.http_status = phase, code, http_status
+        self.smtp_accepted = False
         super().__init__(f"Arena {phase}: {code}" + (f" (HTTP {http_status})" if http_status else ""))
 
 
@@ -165,10 +166,14 @@ def send_arena_digest(expected_session=None, *, report_id=None, recovery_summary
         report = journal.get_daily_score_report(report_id)
     else:
         report = journal.get_latest_daily_score_report()
+        if report and report.get("review_mode") == "stock_close_digest":
+            report = journal.get_latest_daily_score_report(for_arena=True)
     if not report:
         return "omitted_no_report"
     if report_id is not None and report.get("report_id") != report_id:
         return "omitted_report_identity_mismatch"
+    if report.get("review_mode") == "stock_close_digest":
+        return "omitted_unverified_report"
     report_day = date.fromisoformat(report["as_of"])
     if expected_session is not None and report_day != expected_session:
         return "omitted_session_mismatch"
@@ -257,6 +262,10 @@ def send_arena_digest(expected_session=None, *, report_id=None, recovery_summary
     if status_only and (data["digest"].get("mode") != "status"
                         or data["digest"].get("report_day") != report_day.isoformat()):
         raise ArenaDigestError("summary", "invalid_response")
+    if not status_only and datetime.now(timezone.utc) >= opening:
+        # A long prepare can straddle the opening. Leave the reservation for
+        # reconciliation, but never transmit these decisions as today's plan.
+        return "omitted_opened_after_prepare"
     subject, plain, html = render_digest(data["digest"])
     try:
         receipt = send_email(settings["recipient"], subject, plain, html, config=config)
@@ -269,10 +278,16 @@ def send_arena_digest(expected_session=None, *, report_id=None, recovery_summary
     confirmation_payload = {"action": "confirm", "session": session.date().isoformat(), "delivery_id": data["delivery_id"]}
     if status_only:
         confirmation_payload.update(session=report_day.isoformat(), delivery_kind="summary")
-    confirmation = arena(confirmation_payload)
+    try:
+        confirmation = arena(confirmation_payload)
+    except ArenaDigestError as error:
+        error.smtp_accepted = True
+        raise
     if confirmation["status"] != "accepted":
-        raise ArenaDigestError("confirm", "reservation_uncertain")
-    print("Correo de la Arena aceptado por Gmail.")
+        error = ArenaDigestError("confirm", "reservation_uncertain")
+        error.smtp_accepted = True
+        raise error
+    print(f"Correo de la Arena del cierre {report_day.isoformat()} aceptado por Gmail.")
     return "sent"
 
 
@@ -323,7 +338,9 @@ def main():
                 print(f"::warning::Arena pendiente: código={error.code}; un único reintento de preparación. Se conservan las decisiones válidas.", file=sys.stderr)
                 sleep(3)
                 continue
-            _record_status("pending")
+            _record_status("accepted_unconfirmed" if error.smtp_accepted else
+                           "unconfirmed_not_retried" if error.phase == "send" or
+                           error.code == "reservation_uncertain" else "pending")
             print(f"::error::Correo Arena pendiente: fase={error.phase}; código={error.code}; HTTP={error.http_status or 'N/D'}. No se reenvían resúmenes de Stock Signal Lab.", file=sys.stderr)
             return 1
         except Exception:

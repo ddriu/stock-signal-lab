@@ -35,7 +35,8 @@ _READ_METHODS = frozenset({
     "get_alert_preferences", "list_alert_states", "list_paper_simulations",
     "list_paper_daily_runs",
 })
-_UNCACHED_READ_METHODS = frozenset({"get_radar_review_checkpoint", "get_arena_universe_policy"})
+_UNCACHED_READ_METHODS = frozenset({"get_arena_universe_policy", "get_radar_review_checkpoint"})
+_UNCACHED_IO_METHODS = _UNCACHED_READ_METHODS | {"save_radar_review_checkpoint"}
 
 
 def _owner(journal: object) -> str:
@@ -142,15 +143,18 @@ class SessionJournal:
         if not callable(attribute) or name.startswith("_"):
             return attribute
 
-        if name in _UNCACHED_READ_METHODS:
+        if name in _UNCACHED_IO_METHODS:
+            # A paused/interrupted fragment must be able to release a lease
+            # while Streamlit is cancelling that script. This checkpoint is
+            # always read live; it neither uses nor changes the view cache.
             @wraps(attribute)
-            def read_latest(*args, **kwargs):
+            def uncached_io(*args, **kwargs):
                 self._check_owner()
                 result = attribute(*args, **kwargs)
                 self._check_owner()
                 return copy_view_value(result)
 
-            return read_latest
+            return uncached_io
 
         if name in _READ_METHODS:
             @wraps(attribute)

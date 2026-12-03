@@ -24,7 +24,8 @@ from src.arena_data_quality import arena_report_authorized
 from src.arena_universe import read_arena_universe_policy
 from src.arena_universe_policy import validate_arena_policy_owner
 from src.instruments import resolve_analysis_ticker
-from src.saved_close_report import latest_completed_us_session
+from src.saved_close_report import archive_saved_close_report, latest_completed_us_session
+from src.hourly_market_schedule import DAILY_CLOSE_PUBLICATION_MARGIN
 from src.storage import create_journal
 
 
@@ -34,6 +35,11 @@ def _stage_output(**values):
         with open(destination, "a", encoding="utf-8") as output:
             for key, value in values.items():
                 output.write(f"{key}={value}\n")
+    summary = os.getenv("GITHUB_STEP_SUMMARY")
+    if summary and "status" in values:
+        with open(summary, "a", encoding="utf-8") as output:
+            output.write(f"\nArena · cierre **{values.get('report_session', 'N/D')}** · "
+                         f"datos: `{values['status']}`. Este paso no envía correo.\n")
 
 
 def _owner_scope():
@@ -80,14 +86,14 @@ def _quiet_analysis(**kwargs):
         logging.disable(previous)
 
 
-def _authorized_saved_report(journal, session, reference_clock):
+def _authorized_saved_report(journal, session, reference_clock, *, closing_worker=False):
     """Reuse only the current immutable close, current favorites and consent.
 
     Recovery is a retry of the same decision baseline. Recollecting an already
     authorized close can change its report ID and strand partially saved plans.
     The final SQL/Worker still repeat their independent validation under lock.
     """
-    report = journal.get_latest_daily_score_report()
+    report = journal.get_latest_daily_score_report(**({"for_arena": True} if closing_worker else {}))
     if (not isinstance(report, dict) or report.get("as_of") != session
             or report.get("review_mode") not in (None, "saved_close_archive")
             or not isinstance(report.get("report_id"), str)
@@ -114,13 +120,22 @@ def main(*, now=None) -> int:
         print("Arena datos: omitido_sin_propietario_explicito. Sin acceso a datos.")
         _stage_output(status="omitted_unscoped")
         return 0
+    closing_worker = os.getenv("ARENA_CLOSE_CIRCUIT") == "true"
+    reference_clock = datetime.now(timezone.utc) if now is None else now
     try:
-        session = _target_session(now)
+        session = _target_session(reference_clock)
+        if closing_worker:
+            latest = latest_completed_us_session(reference_time=reference_clock)
+            calendar = exchange_calendars.get_calendar("XNYS")
+            if pd.Timestamp(reference_clock) < calendar.session_close(latest) + DAILY_CLOSE_PUBLICATION_MARGIN:
+                _stage_output(status="pending_publication")
+                print("Arena datos: pendiente de publicación del cierre; no se prepara una ronda.")
+                return 0
     except Exception as exc:
         print(f"::error::Arena datos: reloj o calendario no verificable ({type(exc).__name__}).", file=sys.stderr)
         _stage_output(status="error")
         return 1
-    if session is None:
+    if session is None and not closing_worker:
         print("Arena datos: omitido_fuera_de_ventana. La próxima apertura ya no es futura.")
         _stage_output(status="omitted_outside_execution_window")
         return 0
@@ -129,7 +144,20 @@ def main(*, now=None) -> int:
         journal = create_journal(owner)
         if getattr(journal, "owner", None) != owner:
             raise ValueError("Mismatched owner")
-        reference_clock = datetime.now(timezone.utc) if now is None else now
+        if closing_worker:
+            target = session or latest
+            saved = _authorized_saved_report(journal, target, reference_clock, closing_worker=True)
+            if saved is None:
+                # The independent Radar collector already owns provider work.
+                # Even after opening this only seals existing observations;
+                # the downstream request can then be a status summary only.
+                archive_saved_close_report(journal, reference_time=reference_clock, include_methods=True)
+                saved = _authorized_saved_report(journal, target, reference_clock, closing_worker=True)
+            state = ("pending_data" if saved is None else "ready" if session is not None
+                     else "status_only")
+            print(f"Arena datos: {state} · cierre {target}. Sin correo ni modelos en este paso.")
+            _stage_output(status=state, report_session=target, report_id=saved["report_id"] if saved else "")
+            return 0
         saved = _authorized_saved_report(journal, session, reference_clock)
         if saved is not None:
             print("Arena datos: ready; archivo vigente reutilizado sin recalcular ni cambiar su identidad.")

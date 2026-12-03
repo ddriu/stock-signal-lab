@@ -44,7 +44,7 @@ def test_batch_stores_sealed_primary_without_optional_comparison_and_is_idempote
     journal, frames = setup_case(monkeypatch, tmp_path)
     original_policy = policy()
     untouched = deepcopy(original_policy)
-    before = pd.Timestamp.now().floor("s")
+    before = pd.Timestamp.now(tz="UTC").floor("s")
     first = persist(journal, frames, {"MINE": original_policy})
     second = persist(journal, frames, {"MINE": original_policy})
     assert first.saved_tickers == ("MINE",) and first.failures == ()

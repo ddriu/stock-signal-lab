@@ -121,13 +121,17 @@ def _session_close(ticker: str, session: str) -> pd.Timestamp | None:
         return None
 
 
-def _sessions(ticker: str, anchor: str, reference_time: object | None = None) -> tuple[list[str], str]:
+def _sessions(ticker: str, anchor: str, reference_time: object | None = None,
+              *, publication_margin=False) -> tuple[list[str], str]:
     name = _calendar_name(ticker)
     if name == "no_verificado":
         return [], name
     try:
         import exchange_calendars as calendars
         end, clock = pd.Timestamp(anchor), _utc_clock(reference_time)
+        if publication_margin:
+            from src.hourly_market_schedule import DAILY_CLOSE_PUBLICATION_MARGIN
+            clock -= DAILY_CLOSE_PUBLICATION_MARGIN
         calendar = calendars.get_calendar(name)
         sessions = calendar.sessions_in_range(end - pd.Timedelta(days=40), end)
         completed = []
@@ -326,6 +330,7 @@ def build_daily_score_report(
     arena_exclusions: Mapping[str, str] | None = None,
     arena_universe_policy: Mapping[str, object] | None = None,
     arena_policy_owner: str | None = None,
+    include_methods: bool = False,
 ) -> dict[str, object]:
     """Dated, deterministic observed history; never backfill missing scores."""
     held = {_symbol(value) for value in held_tickers if _symbol(value)}
@@ -343,7 +348,8 @@ def build_daily_score_report(
     # A US holiday must not hide a completed European session. Conversely an
     # open US session must not be certified just because Europe has closed.
     # Each participant contributes only its own already-completed sessions.
-    calendars = {ticker: _sessions(ticker, requested_anchor, clock) for ticker in universe} if requested_anchor else {}
+    calendars = {ticker: _sessions(ticker, requested_anchor, clock, publication_margin=include_methods)
+                 for ticker in universe} if requested_anchor else {}
     reference_dates = sorted({day for dates, _ in calendars.values() for day in dates}, reverse=True)[:5]
     anchor = reference_dates[0] if reference_dates else None
     seen: dict[tuple[str, str], list[dict[str, object]]] = {}
@@ -365,7 +371,8 @@ def build_daily_score_report(
         created = timestamp.isoformat() if pd.notna(timestamp) else ""
         seen.setdefault((ticker, day), []).append({"policy": policy, "created": created,
             "id": _text(row.get("id")), "snapshot_id": _text((policy or {}).get("snapshot_id")),
-            "price": row.get("price")})
+            "price": row.get("price"), "entry_score": _score(row.get("entry_score")),
+            "entry_label": _text(row.get("entry_label"))})
     rows, calendar_status = [], "complete"
     for ticker in sorted(universe):
         dates, calendar = calendars.get(ticker, ([], _calendar_name(ticker)))
@@ -376,6 +383,12 @@ def build_daily_score_report(
             observations = seen.get((ticker, day), [])
             observations.sort(key=lambda item: (item["created"], int(item["id"]) if item["id"].isdigit() else -1, item["snapshot_id"]))
             valid = [item for item in observations if item["policy"]]
+            if include_methods:
+                # A later legacy/company snapshot without a completed-close
+                # attestation must not hide a verified analysis of that day.
+                verified = [item for item in valid if
+                    (item["policy"].get("closed_price_validation") or {}).get("contract") == "completed-daily-v1"]
+                valid = verified if verified else valid
             observation = valid[-1] if valid else None
             policy = observation["policy"] if observation else None
             revised = len({item["snapshot_id"] for item in valid}) > 1
@@ -387,7 +400,7 @@ def build_daily_score_report(
         current = policies[0] if policies else None
         current_observations = seen.get((ticker, dates[0]), []) if dates else []
         selected_observation = next((item for item in reversed(current_observations)
-            if current and item.get("snapshot_id") == current.get("snapshot_id")), None)
+            if current and item["policy"] is current), None)
         raw_price = selected_observation.get("price") if selected_observation else None
         try:
             price = None if isinstance(raw_price, bool) else float(raw_price)
@@ -418,6 +431,13 @@ def build_daily_score_report(
             next_step = "Candidata a estudiar: confirmar valoración, precio de entrada, próximo evento y tamaño."
         else:
             next_step = "Esperar para una compra nueva; la tendencia todavía no cumple esta estrategia."
+        methods = {}
+        if include_methods or (current and current.get("closed_price_validation")):
+            from src.digest_methods import method_readings
+            methods["methods"] = method_readings(current, selected_observation or {},
+                session=dates[0] if dates else None, price_bound=price_bound, quality=quality)
+            if current and is_held:
+                methods["position_review"] = _email_excerpt(current["position"].get("management_reading"))
         rows.append({"ticker": ticker, "company_name": resolve_company_name(ticker, names.get(ticker), current or {}),
             "held": is_held, "score": score, "label": label, "history": history, "change": delta,
             "change_reason": reason, "comparison_status": comparison, "next_step": next_step, "status": status,
@@ -431,7 +451,8 @@ def build_daily_score_report(
             "price_source": "analysis_snapshot" if selected_observation else None,
             "price_identity_verified": price_bound,
             "revision_count": revisions, "source": _text((current or {}).get("source")),
-            "policy_version": _text((current or {}).get("policy_version")), "snapshot_id": (current or {}).get("snapshot_id")})
+            "policy_version": _text((current or {}).get("policy_version")), "snapshot_id": (current or {}).get("snapshot_id"),
+            **methods})
     rows.sort(key=daily_score_sort_key)
     arena_quality, arena_universe = resolve_arena_universe(rows, favorite_tickers=favorite_tickers,
         expected_session=_day(as_of) if as_of is not None else None,
@@ -563,6 +584,8 @@ def render_daily_score_email(report: Mapping[str, object], *, app_url: str = APP
     lines = [subject, "Crecimiento + momentum · las notas no son probabilidades de ganar.", ""]
     blocks = []
     all_rows = [row for row in report.get("rows") or [] if isinstance(row, Mapping)]
+    if any("methods" in row for row in all_rows):
+        return _render_methods_close_email(report, all_rows, url, subject)
     overview = daily_score_overview(all_rows)["text"]
     lines.extend([overview, "Datos suficientes no equivale a una compra autorizada.", ""])
     blocks.append(f"<p><strong>{escape(overview)}</strong><br>Datos suficientes no equivale a una compra autorizada.</p>")
@@ -678,3 +701,34 @@ def render_daily_score_email(report: Mapping[str, object], *, app_url: str = APP
         f"Informe de puntuaciones: {identifier}"])
     html = "<!doctype html><html lang='es'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'></head><body style='margin:0;padding:12px;background:#ffffff;font-family:Arial,sans-serif;color:#17253c'><div style='max-width:600px;margin:auto;font-size:14px;line-height:1.45'>" + f"<h1 style='font-size:21px;margin:8px 0'>Stock Signal Lab · cierre {escape(date_label)}</h1><p>Crecimiento + momentum · notas sobre 100, no probabilidad de ganar.</p>" + "".join(blocks) + f"<p><a href='{escape(url, quote=True)}'>Ver las {len(all_rows)} empresas y su detalle</a></p><p style='font-size:12px;color:#64748b'>Una mala entrada no obliga a vender lo que ya tienes. No se ejecutan órdenes. Las lecturas de otros enfoques siguen separadas en la aplicación.</p><small style='overflow-wrap:anywhere'>Informe: {escape(identifier)}</small></div></body></html>"
     return subject, "\n".join(lines), html
+
+
+def _render_methods_close_email(report, rows, url, subject):
+    from src.digest_methods import methods_email
+
+    lines, blocks = methods_email(rows)
+    held = [row for row in rows if row.get("held")]
+    if held:
+        sample = []
+        for row in held[:3]:
+            reading = daily_score_reading(row)
+            sample.append(f"{row['ticker']} · {row.get('position_review') or reading['decision']} "
+                          f"· cierre {row.get('session') or 'N/D'}")
+        lines.extend(["Cartera · seguimiento de posiciones", *sample, ""])
+        blocks.extend(["<h2 style='font-size:17px'>Cartera · seguimiento</h2>",
+                       "<p>" + "<br>".join(escape(line) for line in sample) + "</p>"])
+    virtual = virtual_tracking_lines(report.get("virtual_tracking"))
+    if virtual:
+        lines.extend(["Laboratorio virtual", *virtual, ""])
+        blocks.extend(["<h2 style='font-size:17px'>Laboratorio virtual</h2>",
+                       "<p>" + "<br>".join(escape(line) for line in virtual) + "</p>"])
+    disclaimer = ("Cada método conserva su propia puntuación. Datos incompletos no significan venta. "
+                  "No se ejecutan órdenes.")
+    identifier = _text(report.get("report_id"))
+    lines.extend([disclaimer, "Ver todas las empresas y el informe exacto: " + url, "Informe: " + identifier])
+    html = ("<!doctype html><html lang='es'><body style='margin:0;font:14px/1.45 Arial,sans-serif'>"
+            "<div style='max-width:560px;margin:0 auto;padding:16px'>"
+            f"<h1 style='font-size:19px'>{escape(subject)}</h1>" + "".join(blocks)
+            + f"<p>{escape(disclaimer)}</p><p><a href='{escape(url, quote=True)}'>Ver todas y el informe exacto</a></p>"
+            + f"<small style='overflow-wrap:anywhere'>Informe: {escape(identifier)}</small></div></body></html>")
+    return subject, "\n".join([subject, "", *lines]), html

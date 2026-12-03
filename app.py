@@ -34,7 +34,8 @@ from src.view_cache import get_or_build_view, invalidate_view_cache
 from src.portfolio_view_context import reconcile_home_views
 import src.runtime_compat as _analysis_runtime_module
 
-if getattr(_analysis_runtime_module, "RUNTIME_COMPAT_VERSION", "") != "arena-universe-runtime-v3":
+if (getattr(_analysis_runtime_module, "RUNTIME_COMPAT_VERSION", "") != "arena-universe-runtime-v3"
+        or getattr(_analysis_runtime_module, "RADAR_CLOSE_RUNTIME_VERSION", "") != "radar-pause-runtime-v1"):
     _analysis_runtime_module = importlib.reload(_analysis_runtime_module)
 prepare_analysis_runtime = _analysis_runtime_module.prepare_analysis_runtime
 
@@ -97,6 +98,14 @@ from src.alert_runner import run_daily_alerts
 from src.saved_close_report import archive_saved_close_report
 from src.analysis_snapshots import persist_analysis_batch_snapshots
 from src.radar_review import BATCH_SIZE as RADAR_BATCH_SIZE, RadarOutcome, RadarReview
+from src.radar_analysis import (
+    prepare_data as _prepare_analysis_data,
+    _reference_through,
+    _enrich_current_analysis_policy as _apply_analysis_policy,
+)
+from src.radar_cycle import (new_cycle, pause_cycle, radar_context, release_interrupted_block,
+                             run_close_batch, seal_close_policy)
+from src.radar_inputs import RadarInputReader, published_sessions
 from src.entry_data_gate import ENTRY_DATA_REASONS, normalized_quote_currency_verified, verified_entry_prices
 from src.approximate_returns import build_approximate_return_report
 from src.auth import (
@@ -1394,123 +1403,8 @@ def load_market_data(
     return refreshed_tickers
 
 
-def prepare_data(
-    raw_data: dict[str, pd.DataFrame],
-    raw_fundamentals: dict[str, dict[str, object]],
-    reference_data: dict[str, pd.DataFrame],
-    config: StrategyConfig,
-    *,
-    align_reference_dates: bool = False,
-) -> tuple[
-    dict[str, pd.DataFrame],
-    list[dict[str, object]],
-    dict[str, FundamentalResult],
-    dict[str, ValuationResult],
-    dict[str, RelativeStrengthResult],
-    dict[str, RiskResult],
-    dict[str, OpportunityResult],
-]:
-    prepared: dict[str, pd.DataFrame] = {}
-    summary: list[dict[str, object]] = []
-    fundamental_results: dict[str, FundamentalResult] = {}
-    valuation_results: dict[str, ValuationResult] = {}
-    relative_results: dict[str, RelativeStrengthResult] = {}
-    risk_results: dict[str, RiskResult] = {}
-    opportunity_results: dict[str, OpportunityResult] = {}
-    for ticker, raw_frame in raw_data.items():
-        try:
-            raw_info = raw_fundamentals.get(ticker, {})
-            quote_currency = raw_info.get("currency") or raw_frame.attrs.get("quote_currency")
-            normalized_frame = normalize_price_frame_units(raw_frame, quote_currency)
-            frame = add_signal_columns(add_indicators(normalized_frame, config), config)
-            signal = evaluate_latest_signal(frame, config, ticker=ticker)
-        except ValueError as exc:
-            summary.append({"Ticker": ticker, "Estado": f"Sin señal: {exc}"})
-            continue
-        prepared[ticker] = frame
-        fundamentals = evaluate_fundamentals(raw_fundamentals.get(ticker, {}), ticker)
-        fundamental_results[ticker] = fundamentals
-        valuation = evaluate_valuation(raw_fundamentals.get(ticker, {}), ticker)
-        valuation_results[ticker] = valuation
-        broad_name = benchmark_for_ticker(ticker)
-        sector_name = sector_benchmark(fundamentals.sector, ticker)
-        relative = evaluate_relative_strength(
-            ticker,
-            frame,
-            _reference_through(reference_data.get(broad_name), signal.as_of)
-            if align_reference_dates else reference_data.get(broad_name),
-            broad_name=broad_name,
-            sector=(_reference_through(reference_data.get(sector_name), signal.as_of)
-                    if align_reference_dates else reference_data.get(sector_name)) if sector_name else None,
-            sector_name=sector_name,
-        )
-        relative_results[ticker] = relative
-        risk = evaluate_risk(ticker, frame)
-        risk_results[ticker] = risk
-        opportunity = combine_opportunity(
-            ticker,
-            fundamentals,
-            valuation,
-            signal,
-            relative,
-            risk,
-        )
-        opportunity_results[ticker] = opportunity
-        latest = frame.dropna(subset=["sma_long", "rsi"]).iloc[-1]
-        summary.append(
-            {
-                "Ticker": ticker,
-                "Oportunidad": opportunity.score,
-                "Confianza datos": opportunity.confidence_pct,
-                "Lectura conjunta": opportunity.label,
-                "Calidad empresa": (
-                    float(fundamentals.score) if fundamentals.score is not None else float("nan")
-                ),
-                "Valoración": (
-                    float(valuation.score) if valuation.score is not None else float("nan")
-                ),
-                "Momento entrada": signal.score,
-                "Fuerza relativa": (
-                    float(relative.score) if relative.score is not None else float("nan")
-                ),
-                "Riesgo controlado": (
-                    float(risk.score) if risk.score is not None else float("nan")
-                ),
-                "Sector": fundamentals.sector or "Sin clasificar",
-                "País": fundamentals.country or "Sin clasificar",
-                "Moneda": str(fundamentals.currency or quote_currency or "").upper(),
-                "Cobertura fundamental": fundamentals.coverage_pct,
-                "Lectura entrada": signal.label,
-                "Si ya la tienes": signal.position_label,
-                "Motivo posición": (
-                    "; ".join(signal.risk_factors[:2])
-                    if signal.risk_factors
-                    else "Sin deterioro técnico confirmado"
-                ),
-                "Cierre": float(latest["close"]),
-                "RSI": float(latest["rsi"]),
-                "Fuerza 3 meses": float(latest["momentum_medium_pct"]),
-                "Desde su máximo": float(latest["distance_high_pct"]),
-                "Actividad": float(latest["volume_ratio"]),
-                "Nuevo máximo reciente": "Sí" if bool(latest["breakout"]) else "No",
-                "Fecha": signal.as_of.date(),
-            }
-        )
-    return (
-        prepared,
-        summary,
-        fundamental_results,
-        valuation_results,
-        relative_results,
-        risk_results,
-        opportunity_results,
-    )
-
-
-def _reference_through(frame: pd.DataFrame | None, signal_date) -> pd.DataFrame | None:
-    if frame is None:
-        return None
-    return frame.loc[frame.index.date <= pd.Timestamp(signal_date).date()]
+def prepare_data(*args, **kwargs):
+    return _prepare_analysis_data(*args, **kwargs, signal_evaluator=evaluate_latest_signal)
 
 
 def _report_price(report: InstrumentReport, value: float | None) -> str:
@@ -7080,77 +6974,11 @@ def _analysis_history_method_rows(snapshots: pd.DataFrame, method: str) -> pd.Da
     return pd.DataFrame(records)
 
 
-def _enrich_current_analysis_policy(
-    summary: list[dict[str, object]],
-    prepared: dict[str, pd.DataFrame],
-    raw_fundamentals: dict[str, dict[str, object]],
-    reference_data: dict[str, pd.DataFrame],
-    relative_results: dict[str, RelativeStrengthResult],
-    risk_results: dict[str, RiskResult],
-    *,
-    strategy: StrategyConfig | None = None,
-    position_snapshot: pd.DataFrame | None = None,
-    held_tickers: list[str] | tuple[str, ...] = (),
-    align_reference_dates: bool = False,
-) -> list[dict[str, object]]:
-    """Enriquece copias; los fallos dejan cobertura pendiente, no una compra."""
 
-    growth_results: dict[str, GrowthMomentumResult] = {}
-    fundamental_filters: dict[str, FundamentalFilterResult] = {}
-    growth_failures: dict[str, str] = {}
-    comparative_failures: dict[str, str] = {}
-    growth_config = GrowthMomentumConfig()
-    signal_dates = {row.get("Ticker"): row.get("Fecha") for row in summary}
-    for ticker, frame in prepared.items():
-        try:
-            benchmark = reference_data.get(benchmark_for_ticker(ticker))
-            if align_reference_dates:
-                benchmark = _reference_through(benchmark, signal_dates.get(ticker))
-            growth_results[ticker] = evaluate_growth_momentum(
-                ticker=ticker,
-                frame=frame,
-                info=raw_fundamentals.get(ticker, {}),
-                relative=relative_results.get(ticker),
-                risk=risk_results.get(ticker),
-                broad_market=benchmark,
-                config=growth_config,
-            )
-        except (ValueError, KeyError, TypeError) as exc:
-            growth_failures[ticker] = str(exc) or type(exc).__name__
-        try:
-            fundamental_filters[ticker] = evaluate_fundamental_filter(
-                raw_fundamentals.get(ticker, {}),
-                ticker,
-            )
-        except (ValueError, KeyError, TypeError) as exc:
-            comparative_failures[ticker] = str(exc) or type(exc).__name__
-    contexts = position_contexts_from_snapshot(
-        position_snapshot.to_dict("records")
-        if position_snapshot is not None and not position_snapshot.empty
-        else []
-    )
-    return enrich_analysis_rows(
-        [
-            {
-                **row,
-                "Fuente": (prepared.get(str(row.get("Ticker") or ""), pd.DataFrame()).attrs.get("provider")
-                           or row.get("Fuente") or "Fuente de precio sin verificar"),
-                "Moneda": prepared.get(str(row.get("Ticker") or ""), pd.DataFrame()).attrs.get("display_currency"),
-                "Incidencia principal": growth_failures.get(str(row.get("Ticker") or "")),
-                "Incidencia comparativa": comparative_failures.get(str(row.get("Ticker") or "")),
-            }
-            for row in summary
-        ],
-        growth_results=growth_results,
-        fundamental_filters=fundamental_filters,
-        fundamental_info=raw_fundamentals,
-        position_contexts=contexts,
-        held_tickers=held_tickers,
-        config={
-            "growth": asdict(growth_config),
-            "technical": asdict(strategy or StrategyConfig()),
-        },
-    )
+
+def _enrich_current_analysis_policy(*args, **kwargs):
+    return _apply_analysis_policy(*args, **kwargs, growth_evaluator=evaluate_growth_momentum,
+                                  row_enricher=enrich_analysis_rows)
 
 
 def _analysis_view_context(
@@ -7208,6 +7036,7 @@ def _bind_navigation_owner(owner: str) -> None:
         invalidate_view_cache(st.session_state)
         for key in list(st.session_state):
             if str(key).startswith(("investment_", "_investment_", "_requested_plan_", "_radar_review_", "_radar_fragment_",
+                                    "_radar_close_", "_radar_price_",
                                     "analysis_picker_", "favorite_search_", "favorite_list_search_")):
                 st.session_state.pop(key, None)
         for key in st.session_state.get("_navigation_sidebar_values", {}):
@@ -7247,6 +7076,13 @@ def _remember_analysis_controls(*, restore=False) -> None:
         st.session_state["_navigation_sidebar_values"] = saved
 
 
+def _request_radar_pause(owner: str, run_id: str) -> None:
+    for key in ("_radar_review_execution", "_radar_fragment_defer", "_radar_review_resume",
+                "_force_all_favorite_refresh", "_radar_price_refresh"):
+        st.session_state.pop(key, None)
+    st.session_state["_radar_review_pause"] = (owner, run_id)
+
+
 def render_automatic_review_status(
     review: RadarReview | None, *, compatible: bool, now: datetime, working: bool = False,
     activity: str = "",
@@ -7266,24 +7102,33 @@ def render_automatic_review_status(
     complete = sum(result.status == "complete" for result in review.outcomes.values())
     price_verified = sum(result.price_verified is True for result in review.outcomes.values())
     partial = sum(result.status == "partial" for result in review.outcomes.values())
+    confirmed = sum(result.status in {"complete", "price_only"} for result in review.outcomes.values())
     started = pd.Timestamp(review.started_at).tz_convert("Europe/Madrid").strftime("%d/%m · %H:%M")
     busy = review.busy(now)
     title = (
-        "Revisión en curso" if working or busy
+        "Revisión pausada por ti · liberando el bloque en curso" if review.paused and busy
+        else "Revisión pausada por ti" if review.paused
+        else "Revisión en curso" if working or busy
         else "Revisión pausada" if pending
-        else "Revisión terminada con incidencias" if complete < total
+        else "Revisión terminada con incidencias" if confirmed < total
         else "Revisión terminada"
     )
     st.caption(
         f"{title} · iniciada {started} (Madrid) · {done}/{total} con resultado registrado."
     )
-    st.write(f"**Precios validados (fecha/unidades): {price_verified} · Análisis completos: {complete} · Análisis parciales: {partial}**")
-    st.caption(f"Pendientes: {pending} · Sin análisis completo: {done - complete}. "
-               "Una incidencia puede ser de fundamentales o referencias, no necesariamente del precio.")
+    if review.paused and not busy:
+        st.caption("El avance confirmado se conserva. Puedes reanudarlo; el próximo cierre puede iniciar otra revisión.")
+    if review.mode == "prices":
+        st.write(f"**Precios validados (fecha/unidades): {price_verified} · Pendientes: {pending} · Incidencias: {done - confirmed}**")
+        st.caption("Esta revisión solo actualiza cierres. Los análisis anteriores se conservan; no se han recalculado.")
+    else:
+        st.write(f"**Precios validados (fecha/unidades): {price_verified} · Análisis completos: {complete} · Análisis parciales: {partial}**")
+        st.caption(f"Pendientes: {pending} · Sin análisis completo: {done - complete}. "
+                   "Una incidencia puede ser de fundamentales o referencias, no necesariamente del precio.")
     st.caption("Son controles internos de fecha, histórico y unidades; no equivalen a un contraste independiente con otra fuente.")
     if done < total and (working or busy):
         st.progress(done / total, text=(f"Guardadas {done}/{total} · {activity}" if activity else "Avance guardado"))
-    if done > complete and not working:
+    if done > confirmed and not working:
         with st.expander("Ver qué ha faltado"):
             for status, label in statuses.items():
                 tickers = [ticker for ticker, result in review.outcomes.items() if result.status == status]
@@ -7294,6 +7139,9 @@ def render_automatic_review_status(
                     reason = {
                         **ENTRY_DATA_REASONS,
                         "provider_unavailable": "El proveedor no entregó un histórico verificable",
+                        "provider_timeout": "El proveedor agotó el tiempo de espera del bloque",
+                        "provider_busy": "El proveedor sigue ocupado; se puede reintentar",
+                        "missing_completed_close": "La fuente no ha entregado el último cierre verificable",
                         "analysis_unavailable": "Cierre verificado, pero no se pudo calcular el análisis",
                         "fundamentals_incomplete": "Faltan fundamentales con cobertura suficiente",
                         "reference_unavailable": "Falta el cierre verificable del índice de referencia",
@@ -7326,7 +7174,7 @@ def _archive_completed_radar_report(journal, review: RadarReview) -> None:
     A report-store failure is independent of the already committed review. It
     must not requeue confirmed symbols or mislabel a finished scan as paused.
     """
-    if review.pending:
+    if review.pending or review.mode != "analysis":
         return
     st.session_state.pop("_radar_review_report_result", None)
     try:
@@ -7349,7 +7197,7 @@ def _archive_completed_radar_report(journal, review: RadarReview) -> None:
 
 def _render_radar_report_status(journal, review: RadarReview | None, *, compatible: bool) -> None:
     """A separate, explicit archive retry; passive navigation is read-only."""
-    if not review or not compatible or review.pending:
+    if not review or not compatible or review.pending or review.mode != "analysis":
         return
     result = st.session_state.get("_radar_review_report_result")
     if not isinstance(result, dict) or result.get("owner") != journal.owner or result.get("run_id") != review.run_id:
@@ -7382,6 +7230,25 @@ def _run_radar_batch(
     progress_callback=None,
 ) -> RadarReview:
     """Download, calculate and save just the claimed batch before yielding."""
+    if review.sessions is not None:
+        state = st.session_state
+        reader = state.get("_radar_close_reader")
+        if not isinstance(reader, tuple) or reader[0] != review.run_id:
+            reader = (review.run_id, RadarInputReader(journal, now=review.started_at,
+                      history_days=history_days, auto_adjust=auto_adjust))
+            state["_radar_close_reader"] = reader
+        checkpoint, observed = run_close_batch(
+            journal, review, reader[1], strategy=strategy, worker=worker,
+            now=lambda: datetime.now(timezone.utc), progress=progress_callback,
+        )
+        state["market_data"] = {**state.get("market_data", {}), **observed.prices}
+        if review.mode == "analysis":
+            state["fundamental_data"] = {**state.get("fundamental_data", {}), **observed.fundamentals}
+            state["reference_data"] = {**state.get("reference_data", {}), **reader[1].references}
+        state["_market_view_revision"] = state.get("_market_view_revision", 0) + 1
+        state["_view_data_revision"] = state.get("_view_data_revision", 0) + 1
+        state.pop("download_errors", None)
+        return checkpoint
     claimed = review.claim(worker, datetime.now(timezone.utc))
     _save_radar_checkpoint(journal, claimed)
     batch = claimed.pending[:RADAR_BATCH_SIZE]
@@ -7505,7 +7372,7 @@ def _run_radar_batch(
         # worker if the lease already expired. Confirmed batches stay saved.
         if not committed:
             try:
-                _save_radar_checkpoint(journal, claimed.release())
+                release_interrupted_block(journal, claimed)
             except (JournalStorageError, ValueError, AttributeError):
                 pass
 
@@ -7517,6 +7384,7 @@ def _radar_review_step(
     max_batches: int | None = None,
     continue_review: bool = False,
     progress_slot=None,
+    close_cycle: bool = False,
 ) -> tuple[RadarReview | None, bool]:
     """Read progress on navigation; work only after explicit start/resume."""
     now = datetime.now(timezone.utc)
@@ -7525,13 +7393,33 @@ def _radar_review_step(
          "radar-price-metadata-v2"],
         sort_keys=True, default=str,
     ).encode()).hexdigest()
-    start_requested = allow_work and bool(st.session_state.pop("_force_all_favorite_refresh", False))
+    price_requested = allow_work and bool(st.session_state.pop("_radar_price_refresh", False))
+    start_requested = allow_work and (bool(st.session_state.pop("_force_all_favorite_refresh", False))
+                                      or price_requested)
     resume_requested = allow_work and (
         bool(st.session_state.pop("_radar_review_resume", False)) or continue_review)
+    stop_requested = st.session_state.pop("_radar_review_pause", None) if allow_work else None
     review = None
+    compatible = False
     try:
         review = RadarReview.from_checkpoint(journal.get_radar_review_checkpoint())
-        compatible = bool(review and review.compatible(context, now))
+        mode = "prices" if price_requested else "analysis" if start_requested else review.mode if review else "analysis"
+        def matches(value):
+            if not value:
+                return False
+            if value.sessions is None:
+                return not (close_cycle and start_requested) and value.compatible(context, now)
+            settings = radar_context(strategy, history_days,
+                                     True if mode == "prices" else auto_adjust, mode)
+            return (value.context == settings and set(value.tickers) == set(universe)
+                    and (continue_review or value.sessions == published_sessions(universe, now)))
+        compatible = matches(review)
+        if stop_requested:
+            if review and stop_requested == (journal.owner, review.run_id):
+                review = pause_cycle(journal, review.run_id, now)
+            return review, matches(review)
+        if review and review.paused and continue_review:
+            return review, compatible
         if start_requested or resume_requested:
             st.session_state.pop("_radar_review_notice", None)
             if review and review.busy(now):
@@ -7543,7 +7431,16 @@ def _radar_review_step(
             if resume_requested and not compatible:
                 st.info("Inicia una revisión nueva: la lista, los ajustes o la fecha han cambiado.")
                 return review, compatible
-            if not compatible or (start_requested and not review.pending):
+            if review and review.paused and compatible:
+                resumed = review.resume(now)
+                _save_radar_checkpoint(journal, resumed)
+                review = resumed
+            if close_cycle and start_requested:
+                review = new_cycle(journal, review, universe, now=now, strategy=strategy,
+                    history_days=history_days, auto_adjust=True if mode == "prices" else auto_adjust,
+                    mode=mode, refresh=True)
+                compatible = matches(review)
+            elif not compatible or (start_requested and not review.pending):
                 candidate = RadarReview.start(
                     universe, context, now, revision=review.revision + 1 if review else 1,
                 )
@@ -7555,7 +7452,8 @@ def _radar_review_step(
                 _save_radar_checkpoint(journal, candidate)
                 review = candidate
                 st.session_state.pop("_radar_review_references", None)
-        if not (start_requested or resume_requested) or not compatible or not review.pending:
+                st.session_state.pop("_radar_close_reader", None)
+        if not (start_requested or resume_requested) or not compatible or review.paused or not review.pending:
             return review, compatible
         if max_batches == 0:
             return review, compatible
@@ -7575,7 +7473,8 @@ def _radar_review_step(
             show_progress()
             review = _run_radar_batch(
                 journal, review, worker, history_days=history_days,
-                auto_adjust=auto_adjust, strategy=strategy, alpha_vantage_key=alpha_vantage_key,
+                auto_adjust=True if review.mode == "prices" else auto_adjust,
+                strategy=strategy, alpha_vantage_key=alpha_vantage_key,
                 progress_callback=show_progress,
             )
             processed += 1
@@ -7587,7 +7486,9 @@ def _radar_review_step(
             _archive_completed_radar_report(journal, review)
         return review, True
     except Exception as exc:
-        if start_requested or resume_requested:
+        if stop_requested:
+            st.warning("No se pudo confirmar la pausa. El avance confirmado se conserva; vuelve a comprobarlo.")
+        elif start_requested or resume_requested:
             logging.getLogger(__name__).warning("Revisión de Radar pausada: %s", type(exc).__name__)
             activity = st.session_state.get("_radar_review_last_activity", "Preparando la revisión")
             reason = "Conflicto de guardado" if isinstance(exc, JournalStorageError) else "No se pudo completar el bloque"
@@ -7597,7 +7498,7 @@ def _radar_review_step(
             st.warning(notice)
         elif hasattr(journal, "get_radar_review_checkpoint"):
             st.caption("No se pudo consultar el progreso guardado del Radar.")
-        return review, bool(review and review.compatible(context, now))
+        return review, compatible if review is not None else False
 
 
 @contextmanager
@@ -7634,7 +7535,7 @@ def _radar_review_fragment(
         auto_adjust=auto_adjust, alpha_vantage_key=alpha_vantage_key, allow_work=False,
     )
     if (not review or not compatible or execution.get("run_id") != review.run_id
-            or not review.pending or review.busy(datetime.now(timezone.utc))):
+            or not review.pending or review.paused or review.busy(datetime.now(timezone.utc))):
         st.session_state.pop("_radar_review_execution", None)
         st.rerun()
     slot = st.empty()
@@ -7649,7 +7550,7 @@ def _radar_review_fragment(
         auto_adjust=auto_adjust, alpha_vantage_key=alpha_vantage_key,
         continue_review=True, max_batches=1, progress_slot=slot,
     )
-    if (not review or not compatible or not review.pending
+    if (not review or not compatible or not review.pending or review.paused
             or st.session_state.get("_radar_review_notice") or review.revision == revision):
         st.session_state.pop("_radar_review_execution", None)
         st.rerun()
@@ -7664,6 +7565,20 @@ def _bind_radar_execution_view(view: str) -> None:
     if execution and execution.get("view") != view:
         st.session_state.pop("_radar_review_execution", None)
         st.session_state.pop("_radar_fragment_defer", None)
+
+
+@st.fragment(run_every=1.0)
+def _show_paused_radar_progress(journal, run_id: str, *, compatible: bool) -> None:
+    """Check lease release without reopening the paused download sequence."""
+    try:
+        current = RadarReview.from_checkpoint(journal.get_radar_review_checkpoint())
+    except (JournalStorageError, ValueError):
+        st.caption("La pausa se conservó; no se pudo comprobar si ya se liberó el bloque.")
+        return
+    now = datetime.now(timezone.utc)
+    if not current or current.run_id != run_id or not current.paused or not current.busy(now):
+        st.rerun()
+    render_automatic_review_status(current, compatible=compatible, now=now)
 
 
 def render_market_data_status(
@@ -10374,7 +10289,7 @@ def _render_investment_position_plan(journal: object, *, actor_username: str) ->
 
 
 def _request_all_favorite_refresh(destination: str = "Radar") -> None:
-    """Solicita una revisión completa sin reutilizar la caché de precios."""
+    """Solicita un análisis completo usando los cierres vigentes cuando existen."""
 
     st.session_state["_force_all_favorite_refresh"] = True
     st.session_state["_requested_main_navigation"] = "Analizar"
@@ -10385,6 +10300,10 @@ def _request_all_favorite_refresh(destination: str = "Radar") -> None:
         st.session_state["_requested_analysis_navigation"] = (
             destination if destination in ANALYSIS_OPTIONS else "Radar"
         )
+
+
+def _request_radar_prices() -> None:
+    st.session_state["_radar_price_refresh"] = True
 
 
 def _request_complete_review() -> None:
@@ -12187,22 +12106,41 @@ def render_entry_opportunities_page(
     radar_review: RadarReview | None = None,
     policy_snapshots: dict[str, dict[str, object]] | None = None,
     reference_time: object | None = None,
+    show_methods: bool = False,
 ) -> None:
     """Nueva capa: distingue una buena señal de un buen precio de entrada."""
 
     render_page_intro(
         "🎯 OPORTUNIDADES",
         "Entradas de hoy",
-        "Parte del Radar y separa lo comprable ahora de lo que debe esperar por precio, "
-        "exceso de subida o un evento próximo.",
+        ("Cada método muestra su propia lectura del último cierre publicado."
+         if show_methods else "Parte del Radar y separa lo comprable ahora de lo que debe esperar por precio, "
+         "exceso de subida o un evento próximo."),
     )
-    st.button(
-        "Volver a todas mis empresas",
-        icon=":material/arrow_back:",
-        key="entries_back_to_radar",
-        on_click=_request_analysis_page,
-        args=("Radar",),
-    )
+    if not show_methods:
+        st.button(
+            "Volver a todas mis empresas",
+            icon=":material/arrow_back:",
+            key="entries_back_to_radar",
+            on_click=_request_analysis_page,
+            args=("Radar",),
+        )
+    if show_methods:
+        from src.daily_digest_ui import render_methods_sections
+        from src.saved_close_report import read_radar_methods
+        try:
+            report = read_radar_methods(journal, favorites=favorite_tickers,
+                held=_portfolio_tracking_tickers(journal), reference_time=reference_time,
+                company_names=favorite_labels)
+        except (JournalStorageError, ValueError, AttributeError):
+            st.warning("No se pudieron leer los análisis guardados. La cobertura no se puede confirmar.")
+        else:
+            st.caption("Lecturas guardadas del último cierre publicado de cada mercado. No son órdenes.")
+            render_methods_sections(report["rows"])
+        show_combined = st.toggle("Ver lectura conjunta de tendencia, precio y riesgo",
+                                  key="_radar_show_combined")
+        if not show_combined or not prepared:
+            return
     if not prepared:
         st.info(
             "Todavía no hay precios actualizados para esta lectura. Elige favoritas en "
@@ -12212,6 +12150,18 @@ def render_entry_opportunities_page(
 
     clock = pd.Timestamp(reference_time) if reference_time is not None else pd.Timestamp.now(tz="UTC")
     review_total = len(radar_review.tickers) if radar_review is not None else len(prepared)
+    if radar_review and radar_review.sessions is not None:
+        # Reconstruct the identity only. The existing gate still requires the
+        # identical *persisted* result, calendar, normalized price and quality.
+        policy_snapshots = dict(policy_snapshots or {})
+        for ticker, outcome in radar_review.outcomes.items():
+            if outcome.status != "complete" or ticker not in prepared or ticker not in policy_snapshots:
+                continue
+            try:
+                policy_snapshots[ticker] = seal_close_policy(
+                    policy_snapshots[ticker], prepared[ticker], strategy, ticker, outcome.price_date)
+            except (ValueError, KeyError, TypeError):
+                pass
     gate = verified_entry_prices(prepared, review=radar_review, policies=policy_snapshots, now=clock)
     if gate.excluded:
         st.warning(
@@ -15341,10 +15291,9 @@ def render_email_alert_settings(journal: object) -> None:
 
     st.subheader("Alertas por correo")
     st.write(
-        "Recibe un resumen diario de tus favoritas y posiciones, y alertas de "
-        "Crecimiento y momentum, la estrategia principal. La calidad fundamental "
-        "se muestra como comparación independiente. Para posiciones abiertas, "
-        "los avisos revisan el riesgo y la tesis de su plan guardado."
+        "El resumen de cierre separa técnico, crecimiento + momentum y tesis de largo plazo. "
+        "El correo de Arena se gestiona por separado. Los avisos configurados y el seguimiento "
+        "de posiciones siguen usando el riesgo y la tesis guardados."
     )
     st.info(
         "Una alerta invita a revisar los datos; no compra, vende ni envía órdenes a "
@@ -15368,6 +15317,28 @@ def render_email_alert_settings(journal: object) -> None:
     ):
         st.error("No se pueden gestionar alertas de una cuenta distinta de la sesión.")
         return
+
+    with st.expander("Estado de los dos correos"):
+        read_status = getattr(journal, "get_daily_digest_status", None)
+        if callable(read_status) and preferences.enabled and preferences.email:
+            from src.alert_runner import _daily_digest_delivery_key
+            from src.saved_close_report import latest_completed_us_session
+
+            try:
+                close = latest_completed_us_session()
+                state = read_status(_daily_digest_delivery_key(journal_owner, preferences.email, close))
+            except (JournalStorageError, ValueError):
+                st.caption("Stock Signal Lab · no se pudo consultar el registro del envío.")
+            else:
+                label = {"sent": "Aceptado por el servidor de correo",
+                         "reserved": "Reservado; aceptación no confirmada",
+                         "uncertain": "No confirmado; no se reenvía automáticamente",
+                         "failed": "Falló; se conserva la reserva"}.get(state, "Sin reserva registrada")
+                st.caption(f"Stock Signal Lab · cierre {close}: {label}. No acredita recepción en bandeja.")
+        st.link_button("Ejecuciones de Stock Signal Lab",
+                       "https://github.com/ddriu/stock-signal-lab/actions/workflows/daily-alerts.yml")
+        st.link_button("Ejecuciones de Arena",
+                       "https://github.com/ddriu/stock-signal-lab/actions/workflows/arena-mail-recovery.yml")
 
     with st.form("email_alert_preferences_form"):
         email_address = st.text_input(
@@ -16225,17 +16196,18 @@ def main(*, route: Route | None = None, pages=None) -> None:
         )
     )
     review_position_tickers: list[str] = []
+    personal_radar = route is not None and route.key in {"radar", "entradas"}
     review_view_key = route.key if route is not None else f"{selected_section}/{analysis_section}/{analysis_detail}"
     _bind_radar_execution_view(review_view_key)
     if automatic_review_page:
         try:
             review_position_tickers = [
                 *_portfolio_tracking_tickers(journal),
-                *_portfolio_tracking_tickers(group_journal),
+                *([] if personal_radar else _portfolio_tracking_tickers(group_journal)),
             ]
         except JournalStorageError:
             review_position_tickers = []
-    review_favorite_tickers = favorite_tickers
+    review_favorite_tickers = list(private_favorites.get("ticker", [])) if personal_radar else favorite_tickers
     if (
         analysis_section == "Estrategias"
         and analysis_detail == "Ventaja relativa"
@@ -16512,7 +16484,8 @@ def main(*, route: Route | None = None, pages=None) -> None:
         for error in st.session_state.get("download_errors", []):
             st.warning(error)
 
-    passive_catalog = route is not None and route.key == "radar" and not should_load_market
+    passive_catalog = (route is not None and not should_load_market and
+        (route.key == "radar" or (route.key == "entradas" and not st.session_state.get("_radar_show_combined"))))
     if not should_load_market and not passive_catalog:
         try:
             cached_tickers = _portfolio_tracking_tickers(journal)
@@ -16554,6 +16527,7 @@ def main(*, route: Route | None = None, pages=None) -> None:
         opportunity_results,
     ) = ({}, [], {}, {}, {}, {}, {}) if passive_catalog else _analysis_view_context(
         raw_data, raw_fundamentals, reference_data, strategy, journal,
+        **({"align_reference_dates": True} if route is not None and route.key == "entradas" else {}),
     )
     policy_snapshots = {
         str(row["Ticker"]): row["Política de análisis"]
@@ -16620,37 +16594,56 @@ def main(*, route: Route | None = None, pages=None) -> None:
         with _analysis_result_surface(automatic_review_page):
             if route is not None and analysis_section == "Radar":
                 st.button(
-                    "Actualizar ahora todas mis favoritas", key="radar_primary_refresh",
+                    "Actualizar análisis", key="radar_primary_refresh",
                     icon=":material/refresh:", type="primary",
-                    disabled=(not favorite_tickers
+                    disabled=(not review_universe
                         or bool(st.session_state.get("_force_all_favorite_refresh")
                                 or st.session_state.get("_radar_review_resume")
+                                or st.session_state.get("_radar_price_refresh")
                                 or st.session_state.get("_radar_review_execution"))
                         or bool(radar_review and radar_review.busy(datetime.now(timezone.utc)))),
                     on_click=_request_all_favorite_refresh,
                 )
-                st.caption("Consulta los cierres y guarda el avance por bloques. Abrir Radar muestra lo guardado sin descargar.")
-            elif analysis_section in {"Radar", "Oportunidades", "Estrategias"}:
+                st.button("Actualizar precios", key="radar_prices_refresh",
+                    icon=":material/refresh:",
+                    disabled=(not review_universe or bool(st.session_state.get("_radar_review_execution"))
+                              or bool(radar_review and radar_review.busy(datetime.now(timezone.utc)))),
+                    on_click=_request_radar_prices)
+                st.caption("Tus favoritas privadas y posiciones se revisan por mercado, aunque cierres la aplicación. "
+                           "Los botones permiten revisar o retomar con los cierres vigentes; las visitas no descargan precios.")
+            elif analysis_section in {"Radar", "Oportunidades", "Estrategias"} and (
+                route is None or route.key != "entradas"
+            ):
                 render_market_data_status(raw_data, favorite_tickers, show_refresh=analysis_section == "Radar")
             if automatic_review_page:
                 requested_review = bool(st.session_state.get("_force_all_favorite_refresh")
-                                        or st.session_state.get("_radar_review_resume"))
+                                        or st.session_state.get("_radar_review_resume")
+                                        or st.session_state.get("_radar_price_refresh"))
                 if not favorite_storage_error:
                     radar_review, radar_compatible = _radar_review_step(
                         journal, review_universe, strategy=strategy,
                         history_days=max(1, (end - start).days), auto_adjust=auto_adjust,
                         alpha_vantage_key=alpha_vantage_key,
-                        max_batches=0,
+                        max_batches=0, close_cycle=route is not None,
                     )
                 if requested_review and not favorite_storage_error:
-                    if (radar_review and radar_compatible and radar_review.pending
+                    if (radar_review and radar_compatible and radar_review.pending and not radar_review.paused
                             and not radar_review.busy(datetime.now(timezone.utc))):
                         st.session_state["_radar_review_execution"] = {
                             "owner": journal.owner, "run_id": radar_review.run_id, "view": review_view_key,
                         }
                 execution = st.session_state.get("_radar_review_execution")
+                if (route is not None and route.key == "radar" and radar_review
+                        and radar_review.pending and not radar_review.paused
+                        and ((execution and execution.get("run_id") == radar_review.run_id)
+                             or radar_review.busy(datetime.now(timezone.utc)))):
+                    # The execution is armed above. Rendering the button before
+                    # then leaves it absent during all later fragment ticks.
+                    st.button("Pausar revisión", key="radar_pause_review", icon=":material/pause:",
+                        on_click=_request_radar_pause, args=(journal.owner, radar_review.run_id),
+                        help="Detiene la secuencia sin borrar los bloques confirmados.")
                 if execution and not favorite_storage_error:
-                    if (radar_review and radar_compatible and radar_review.pending
+                    if (radar_review and radar_compatible and radar_review.pending and not radar_review.paused
                             and execution.get("owner") == journal.owner
                             and execution.get("run_id") == radar_review.run_id):
                         # The initial fragment renders only. The page must finish
@@ -16668,14 +16661,17 @@ def main(*, route: Route | None = None, pages=None) -> None:
                 notice = st.session_state.pop("_radar_review_notice", None)
                 if notice:
                     st.warning(notice)
-                render_automatic_review_status(
-                    radar_review, compatible=radar_compatible, now=datetime.now(timezone.utc),
-                )
-                _render_radar_report_status(journal, radar_review, compatible=radar_compatible)
-                if st.session_state.get("download_errors"):
-                    with st.expander("Detalles guardados de la última consulta"):
-                        for error in st.session_state["download_errors"]:
-                            st.warning(error)
+                if route is None or route.key != "entradas":
+                    now = datetime.now(timezone.utc)
+                    if radar_review and radar_review.paused and radar_review.busy(now):
+                        _show_paused_radar_progress(journal, radar_review.run_id, compatible=radar_compatible)
+                    else:
+                        render_automatic_review_status(radar_review, compatible=radar_compatible, now=now)
+                    _render_radar_report_status(journal, radar_review, compatible=radar_compatible)
+                    if st.session_state.get("download_errors"):
+                        with st.expander("Detalles guardados de la última consulta"):
+                            for error in st.session_state["download_errors"]:
+                                st.warning(error)
             if analysis_section == "Radar":
                 render_opportunities_page(
                     raw_data,
@@ -16706,10 +16702,11 @@ def main(*, route: Route | None = None, pages=None) -> None:
                     risk_results,
                     raw_fundamentals,
                     journal,
-                    favorite_tickers,
+                    review_favorite_tickers if personal_radar else favorite_tickers,
                     favorite_labels,
                     radar_review=radar_review if radar_compatible else None,
                     policy_snapshots=policy_snapshots,
+                    show_methods=route is not None,
                 )
             elif (
                 analysis_section == "Estrategias"

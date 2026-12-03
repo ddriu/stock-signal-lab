@@ -1420,13 +1420,15 @@ class SupabaseTradingJournal:
             raise JournalStorageError("La versión del informe guardado no coincide.")
         return report
 
-    def get_latest_daily_score_report(self) -> dict[str, object] | None:
+    def get_latest_daily_score_report(self, *, for_arena=False) -> dict[str, object] | None:
         """Fetch only this owner's latest immutable report, never raw analysis."""
         rows = self._request(
             "GET", endpoint=f"{self.url}/rest/v1/daily_score_reports",
             params={"owner": f"eq.{self.owner}",
                     "select": "owner,report_id,market_date,report_json",
-                    "order": "market_date.desc,created_at.desc,report_id.desc", "limit": "1"},
+                    "order": "market_date.desc,created_at.desc,report_id.desc", "limit": "1",
+                    **({"or": "(report_json->>review_mode.is.null,report_json->>review_mode.neq.stock_close_digest)"}
+                       if for_arena else {})},
         ).json()
         if not isinstance(rows, list) or len(rows) > 1:
             raise JournalStorageError("El informe guardado no tiene un formato válido.")
@@ -1464,6 +1466,19 @@ class SupabaseTradingJournal:
                 or rows[0].get("delivery_key") != key):
             raise JournalStorageError("No se pudo confirmar la reserva del correo; no se enviará.")
         return True
+
+    def get_daily_digest_status(self, delivery_key: str) -> str | None:
+        key = digest_identifier(delivery_key)
+        rows = self._request("GET", endpoint=f"{self.url}/rest/v1/daily_digest_deliveries",
+            params={"owner": f"eq.{self.owner}", "delivery_key": f"eq.{key}",
+                    "select": "owner,delivery_key,status", "limit": "2"}).json()
+        if rows == []:
+            return None
+        if (not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict)
+                or rows[0].get("owner") != self.owner or rows[0].get("delivery_key") != key
+                or rows[0].get("status") not in {"reserved", "sent", "failed", "uncertain"}):
+            raise JournalStorageError("No se pudo confirmar el estado del correo.")
+        return rows[0]["status"]
 
     def finish_daily_digest(self, delivery_key: str, status: str, error_type: str = "") -> None:
         key = digest_identifier(delivery_key)

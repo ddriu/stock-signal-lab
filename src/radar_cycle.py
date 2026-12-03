@@ -1,0 +1,280 @@
+"""Durable closing work shared by Streamlit and the scheduled worker."""
+from __future__ import annotations
+
+from dataclasses import asdict
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
+import json
+from uuid import uuid4
+
+import pandas as pd
+
+from config import StrategyConfig
+from src.analysis_policy import _snapshot_id
+from src.analysis_snapshots import persist_analysis_batch_snapshots
+from src.data_sources import benchmark_for_ticker
+from src.entry_data_gate import normalized_quote_currency_verified
+from src.growth_momentum import growth_fundamental_status
+from src.hourly_market_refresh import market_universe
+from src.navigation import merge_analysis_ticker_sources
+from src.portfolio_snapshot import latest_portfolio_snapshot, reconcile_current_portfolio
+from src.price_units import normalize_price_frame_units, PriceUnitError
+from src.radar_analysis import prepare_data, _enrich_current_analysis_policy
+from src.radar_inputs import RadarInputReader, published_sessions
+from src.radar_review import BATCH_SIZE, RadarOutcome, RadarReview
+from src.signal_engine import evaluate_latest_signal
+from src.supabase_journal import JournalStorageError
+
+DEFAULT_HISTORY_DAYS = 365 * 5
+RECOVERY_CODES = frozenset({
+    "no_data", "stale_close", "currency_unverified", "provider_timeout", "provider_busy",
+    "missing_completed_close", "provider_unavailable", "reference_unavailable", "storage_failed",
+    "fundamentals_incomplete",
+})
+
+
+def radar_context(strategy, history_days, auto_adjust, mode):
+    # Membership is validated separately by the session map. Adding a favorite
+    # must not discard already confirmed symbols with the same settings/close.
+    settings = [asdict(strategy), history_days, auto_adjust, mode, "radar-close-circuit-v1"]
+    return sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
+
+
+def save_checkpoint(journal, review):
+    if not journal.save_radar_review_checkpoint(
+        review.checkpoint(), expected_revision=review.revision - 1 or None,
+    ):
+        raise JournalStorageError("La revisión se ha actualizado desde otra sesión.")
+
+
+def pause_cycle(journal, run_id, now):
+    """Pause only the shown run, preserving every confirmed outcome."""
+    for _ in range(3):
+        review = RadarReview.from_checkpoint(journal.get_radar_review_checkpoint())
+        if not review or review.run_id != run_id or review.paused or not review.pending:
+            return review
+        try:
+            paused = review.pause(now)
+            save_checkpoint(journal, paused)
+            return paused
+        except JournalStorageError:
+            continue
+    raise JournalStorageError("No se pudo confirmar la pausa de la revisión.")
+
+
+def release_interrupted_block(journal, claimed):
+    """Release our unfinished lease without overwriting a concurrent pause."""
+    try:
+        save_checkpoint(journal, claimed.release())
+    except (JournalStorageError, ValueError):
+        latest = RadarReview.from_checkpoint(journal.get_radar_review_checkpoint())
+        if latest and latest.paused and latest.run_id == claimed.run_id and latest.worker == claimed.worker:
+            save_checkpoint(journal, latest.release())
+
+
+def new_cycle(journal, review, universe, *, now, strategy, history_days, auto_adjust,
+              mode="analysis", refresh=False, retry_codes=()):
+    tickers = merge_analysis_ticker_sources(universe)
+    if not tickers or (review and review.busy(now)):
+        return review
+    sessions = published_sessions(tickers, now)
+    context = radar_context(strategy, history_days, auto_adjust, mode)
+    synchronized = review and review.sessions == sessions and review.context == context
+    if synchronized and (review.pending or not (refresh or retry_codes)):
+        return review
+    prior = dict(review.outcomes) if review and review.sessions and review.context == context else {}
+    kept = {ticker: result for ticker, result in prior.items()
+            if ticker in sessions and review.sessions.get(ticker) == sessions.get(ticker)
+            and not refresh and result.diagnostic_code not in retry_codes}
+    if synchronized and set(kept) == set(prior):
+        return review
+    candidate = RadarReview.start(tickers, context, now, revision=review.revision + 1 if review else 1,
+        mode=mode, sessions=sessions, outcomes=kept)
+    save_checkpoint(journal, candidate)
+    return candidate
+
+
+def portfolio_context(journal):
+    """Use the existing portfolio reconciliation; do not write portfolio data."""
+    snapshot, _ = latest_portfolio_snapshot(journal.list_portfolio_snapshot_positions())
+    opened = journal.open_positions()
+    operations = journal.list_operations()
+    if not snapshot.empty:
+        current = reconcile_current_portfolio(snapshot, operations, opened) if not operations.empty else snapshot
+        assets = current.get("analysis_ticker", [])
+    else:
+        assets = opened.get("ticker", [])
+    return snapshot, merge_analysis_ticker_sources(value for value in assets if isinstance(value, str))
+
+
+def run_close_batch(journal, review, reader, *, strategy, worker=None, now=None,
+                    portfolio=None, progress=None):
+    """Independent provider errors commit with the good rows. Storage can retry."""
+    clock = now or (lambda: datetime.now(timezone.utc))
+    owner = worker or uuid4().hex
+    claimed = review.claim(owner, clock())
+    save_checkpoint(journal, claimed)
+    symbols = claimed.pending[:BATCH_SIZE]
+    committed = False
+
+    def stage(symbol, label):
+        if progress:
+            progress(symbol, label)
+
+    try:
+        stage("", "Comprobando cierres guardados")
+        observed = reader.read_prices(symbols, stage)
+        if review.mode == "analysis":
+            reader.read_analysis_inputs(observed, stage)
+        stage("", "Guardando avance del bloque")
+        outcomes = {}
+        for ticker in symbols:
+            frame = observed.prices.get(ticker)
+            code = observed.diagnostics.get(ticker)
+            if frame is None:
+                outcomes[ticker] = RadarOutcome("stale" if code == "stale_close" else "no_data",
+                    diagnostic_code=code or "missing_completed_close")
+            elif frame.index[-1].date().isoformat() != review.sessions[ticker]:
+                outcomes[ticker] = RadarOutcome("stale", diagnostic_code="stale_close")
+            elif review.mode == "prices":
+                persisted = ticker in observed.stored_prices
+                outcomes[ticker] = RadarOutcome("price_only" if persisted else "not_saved",
+                    price_date=review.sessions[ticker], price_verified=True,
+                    diagnostic_code=None if persisted else "storage_failed")
+        # Renew the CAS before snapshots, fencing a worker that lost its lease.
+        renewed = claimed.claim(owner, clock())
+        save_checkpoint(journal, renewed)
+        claimed = renewed
+        if review.mode == "analysis":
+            good = {s: f for s, f in observed.prices.items() if s not in outcomes}
+            positions, held = portfolio if portfolio is not None else portfolio_context(journal)
+            for ticker, frame in good.items():
+                session = review.sessions[ticker]
+                info = observed.fundamentals.get(ticker, {})
+                stage(ticker, "Calculando el análisis del cierre")
+                outcomes[ticker] = _analyze_and_save(journal, ticker, frame, info, reader.references,
+                    strategy, positions, held, session, observed.diagnostics.get(ticker))
+        checkpoint = claimed.release({ticker: outcomes[ticker] for ticker in symbols})
+        save_checkpoint(journal, checkpoint)
+        committed = True
+        return checkpoint, observed
+    finally:
+        if not committed:
+            try:
+                release_interrupted_block(journal, claimed)
+            except (JournalStorageError, ValueError):
+                pass
+
+
+def _analyze_and_save(journal, ticker, frame, info, references, strategy, positions, held, session, issue):
+    try:
+        normalize_price_frame_units(frame, info.get("currency"), require_verified=True)
+    except PriceUnitError:
+        # A conflicting company payload cannot contaminate the price or be
+        # used for Growth. The technical method still has its verified close.
+        info, issue = {}, "currency_mismatch"
+    try:
+        prepared, rows, fundamentals, valuations, relatives, risks, opportunities = prepare_data(
+            {ticker: frame}, {ticker: info}, references, strategy, align_reference_dates=True)
+        if ticker not in prepared or pd.Timestamp(rows[0].get("Fecha")).date().isoformat() != session:
+            raise ValueError("The method did not read the pinned close.")
+        priced = normalized_quote_currency_verified(prepared[ticker])
+        rows = _enrich_current_analysis_policy(rows, prepared, {ticker: info}, references, relatives, risks,
+            strategy=strategy, position_snapshot=positions, held_tickers=held, align_reference_dates=True)
+        policy = rows[0]["Política de análisis"]
+        if priced:
+            policy = seal_close_policy(policy, prepared[ticker], strategy, ticker, session)
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError):
+        return RadarOutcome("no_data", price_date=session, price_verified=True,
+                            diagnostic_code="analysis_unavailable")
+    try:
+        seen = journal.list_analysis_snapshots_for_sessions([session], tickers=(ticker,))
+        if seen.attrs.get("possibly_truncated"):
+            raise JournalStorageError("El historial no se pudo verificar completo.")
+        persisted = persist_analysis_batch_snapshots(journal, [ticker], prepared, fundamentals,
+            valuations, relatives, risks, opportunities, strategy, policy_snapshots={ticker: policy},
+            existing_snapshots=seen)
+        if not (persisted.saved_count or persisted.existing_tickers):
+            raise JournalStorageError("El análisis no se pudo guardar.")
+    except (JournalStorageError, ValueError):
+        return RadarOutcome("not_saved", price_date=session, price_verified=priced, diagnostic_code="storage_failed")
+    fundamental_status = growth_fundamental_status(info)
+    reference = references.get(benchmark_for_ticker(ticker))
+    has_reference = (reference is not None and not reference.empty and
+                     reference.index[0].date().isoformat() <= session)
+    complete = priced and issue != "storage_failed" and fundamental_status == "complete" and has_reference and all(
+        policy.get(method, {}).get("data_status") == "complete" for method in ("primary", "comparative")
+    )
+    return RadarOutcome("complete" if complete else "partial", fundamental_status, session,
+        policy["snapshot_id"], None if complete else
+        "currency_unverified" if not priced else issue or
+        ("fundamentals_incomplete" if fundamental_status != "complete" else
+         "reference_unavailable" if not has_reference else "analysis_partial"), priced)
+
+
+def seal_close_policy(policy, frame, strategy, ticker, session):
+    """Same identity for saving and for the optional, exact combined reading."""
+    signal = evaluate_latest_signal(frame, strategy, ticker=ticker)
+    if signal.as_of.date().isoformat() != session:
+        raise ValueError("The method did not read the pinned close.")
+    sealed = {**policy, "closed_price_validation": {"session": session, "contract": "completed-daily-v1"},
+        "technical_entry": {"score": signal.score, "reading": signal.label,
+            "reason": "; ".join(signal.positive_factors[:2]) or signal.explanation or signal.label}}
+    sealed["snapshot_id"] = _snapshot_id(sealed)
+    return sealed
+
+
+def scheduled_cycle(journal, *, now=None, max_batches=32, time_budget=900,
+                    reader_factory=RadarInputReader, monotonic=None):
+    """Continue without a browser. Reuse earlier venues' confirmed outcomes."""
+    from time import monotonic as wall_clock
+
+    clock = now or (lambda: datetime.now(timezone.utc))
+    monotonic = monotonic or wall_clock
+    instant = clock()
+    review = RadarReview.from_checkpoint(journal.get_radar_review_checkpoint())
+    tickers = market_universe(journal, limit=1000)
+    if not tickers or (review and review.busy(instant)):
+        return review
+    if review and review.paused:
+        # This stop applies to the current sweep, not to the scheduler forever.
+        # Do not mistake a close already passed at the time of pause for a new one.
+        if review.paused_at is None:
+            return review
+        at_pause = published_sessions(tickers, review.paused_at)
+        current = published_sessions(tickers, instant)
+        if not any(day and day > (at_pause[ticker] or day) for ticker, day in current.items()):
+            return review
+        # A new closing session may start another cycle. It must not continue
+        # the previous paused run even when an older context is still present.
+    strategy = StrategyConfig()
+    context = radar_context(strategy, DEFAULT_HISTORY_DAYS, True, "analysis")
+    if (review and review.pending and review.context != context
+            and instant - review.started_at < timedelta(minutes=45)):
+        return review
+    retry_codes = frozenset()
+    if review and not review.pending and instant - review.started_at >= timedelta(hours=1):
+        retry_codes = RECOVERY_CODES
+        if instant - review.started_at < timedelta(hours=4):
+            retry_codes = retry_codes - {"fundamentals_incomplete"}
+    review = new_cycle(journal, review, tickers, now=instant, strategy=strategy,
+        history_days=DEFAULT_HISTORY_DAYS, auto_adjust=True, retry_codes=retry_codes)
+    if not review or not review.pending:
+        return review
+    deadline = monotonic() + time_budget
+    reader = reader_factory(journal, now=review.started_at, history_days=DEFAULT_HISTORY_DAYS, auto_adjust=True)
+    portfolio = portfolio_context(journal)
+    for _ in range(max_batches):
+        if not review.pending or monotonic() >= deadline:
+            break
+        try:
+            review, _ = run_close_batch(journal, review, reader, strategy=strategy,
+                                        now=clock, portfolio=portfolio)
+        except JournalStorageError:
+            concurrent = RadarReview.from_checkpoint(journal.get_radar_review_checkpoint())
+            if concurrent and concurrent.revision > review.revision:
+                # Another worker has progressed or our unfinished lease was
+                # released. Neither case warrants repeating a confirmed block.
+                return concurrent
+            raise
+    return review

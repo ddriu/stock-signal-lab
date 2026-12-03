@@ -56,7 +56,7 @@ def latest_completed_us_session(*, reference_time=None) -> str:
     return session.date().isoformat()
 
 
-def _sessions(session: str, universe: Iterable[str], clock: pd.Timestamp) -> tuple[str, ...]:
+def _sessions(session: str, universe: Iterable[str], clock: pd.Timestamp, *, methods=False) -> tuple[str, ...]:
     calendar = exchange_calendars.get_calendar("XNYS")
     day = pd.Timestamp(session)
     result = set()
@@ -69,7 +69,7 @@ def _sessions(session: str, universe: Iterable[str], clock: pd.Timestamp) -> tup
     for ticker in universe:
         name = _calendar_name(ticker)
         if name not in seen_calendars:
-            days, _ = _daily_sessions(ticker, session, clock)
+            days, _ = _daily_sessions(ticker, session, clock, publication_margin=methods)
             result.update(days)
             seen_calendars.add(name)
     return tuple(sorted(result, reverse=True))
@@ -86,6 +86,7 @@ def build_saved_close_report(
     reference_time=None,
     arena_universe_policy: Mapping[str, object] | None = None,
     arena_policy_owner: str | None = None,
+    include_methods: bool = False,
 ) -> dict[str, object]:
     """Pure saved-input reconstruction: missing inputs stay N/D and blocked."""
     clock = _clock(reference_time)
@@ -98,6 +99,7 @@ def build_saved_close_report(
         company_names=company_names, favorite_tickers=sorted(favorites),
         as_of=session, reference_time=clock,
         arena_universe_policy=arena_universe_policy, arena_policy_owner=arena_policy_owner,
+        include_methods=include_methods,
     )
     # This archive's target is explicitly the completed US close. Foreign and
     # unknown-only universes may have an older/no display anchor; keep every row
@@ -120,18 +122,7 @@ def _owner_frame(frame, owner: str) -> pd.DataFrame:
     return frame
 
 
-def archive_saved_close_report(journal, *, reference_time=None) -> SavedCloseReportResult:
-    """Read only this journal's universe; append its exact immutable report.
-
-    No preference enumeration, provider download, alert claim, SMTP, simulation,
-    portfolio write or Arena request is reachable from this service.
-    """
-    owner = validate_radar_checkpoint_owner(getattr(journal, "owner", None))
-    if owner.lower() in {"anon", "anonymous", "public", GROUP_PORTFOLIO_OWNER}:
-        raise ValueError("El archivo necesita un propietario privado explícito.")
-    clock = _clock(reference_time)
-    session = latest_completed_us_session(reference_time=clock)
-    arena_universe_policy = read_arena_universe_policy(journal, reference_time=clock)
+def _catalog_for_close(journal, owner):
     favorites_frame = _owner_frame(journal.list_favorites(), owner)
     if not favorites_frame.empty and ("ticker" not in favorites_frame
             or any(not isinstance(value, str) or not value.strip() for value in favorites_frame["ticker"])):
@@ -148,11 +139,11 @@ def archive_saved_close_report(journal, *, reference_time=None) -> SavedCloseRep
         for row in latest.to_dict("records"):
             if isinstance(row.get("analysis_ticker"), str):
                 names.setdefault(row["analysis_ticker"], row.get("asset_name") or row["analysis_ticker"])
-    universe = sorted(favorites | held)
-    if not universe:
-        return SavedCloseReportResult(status="empty", session=session)
+    return favorites, held, names
+
+
+def _read_close_snapshots(journal, owner, universe, sessions):
     pages = []
-    sessions = _sessions(session, universe, clock)
     for date_offset in range(0, len(sessions), 5):
         for offset in range(0, len(universe), _SNAPSHOT_TICKER_BATCH_SIZE):
             page = _owner_frame(journal.list_analysis_snapshots_for_sessions(
@@ -161,9 +152,68 @@ def archive_saved_close_report(journal, *, reference_time=None) -> SavedCloseRep
             if page.attrs.get("possibly_truncated"):
                 raise JournalStorageError("El archivo de cierre no pudo verificar todo el historial acotado.")
             pages.append(page)
-    report = build_saved_close_report(pd.concat(pages, ignore_index=True),
+    return pd.concat(pages, ignore_index=True) if pages else pd.DataFrame()
+
+
+def read_radar_methods(journal, *, favorites, held, reference_time=None, company_names=None):
+    """Current market-by-market entries. Only bounded journal reads, no network providers."""
+    from src.radar_inputs import published_sessions
+
+    owner = validate_radar_checkpoint_owner(getattr(journal, "owner", None))
+    clock = _clock(reference_time)
+    universe = sorted(_symbols(favorites) | _symbols(held))
+    sessions = published_sessions(universe, clock)
+    anchor = max((value for value in sessions.values() if value), default=clock.date().isoformat())
+    needed = sorted({day for day in sessions.values() if day})
+    snapshots = _read_close_snapshots(journal, owner, universe, needed)
+    return build_daily_score_report(snapshots, tickers=universe, held_tickers=held,
+        company_names=company_names, as_of=anchor, reference_time=clock, include_methods=True)
+
+
+def read_group_closing_rows(journal, *, reference_time, exclude=()):
+    """Only the opted-in, existing group scope; never attach it to Arena."""
+    if getattr(journal, "owner", None) != GROUP_PORTFOLIO_OWNER:
+        raise ValueError("No se pudo verificar el alcance del grupo.")
+    clock = _clock(reference_time)
+    session = latest_completed_us_session(reference_time=clock)
+    favorites, held, names = _catalog_for_close(journal, GROUP_PORTFOLIO_OWNER)
+    universe = sorted((favorites | held) - set(exclude))
+    if not universe:
+        return []
+    frames = _read_close_snapshots(journal, journal.owner, universe, _sessions(session, universe, clock, methods=True))
+    return build_daily_score_report(frames, tickers=universe, held_tickers=held & set(universe), company_names=names,
+        as_of=session, reference_time=clock, include_methods=True)["rows"]
+
+
+def archive_saved_close_report(journal, *, reference_time=None, include_methods=False,
+                               stock_only=False) -> SavedCloseReportResult:
+    """Read only this journal's universe; append its exact immutable report.
+
+    No preference enumeration, provider download, alert claim, SMTP, simulation,
+    portfolio write or Arena request is reachable from this service.
+    """
+    owner = validate_radar_checkpoint_owner(getattr(journal, "owner", None))
+    if owner.lower() in {"anon", "anonymous", "public", GROUP_PORTFOLIO_OWNER}:
+        raise ValueError("El archivo necesita un propietario privado explícito.")
+    clock = _clock(reference_time)
+    session = latest_completed_us_session(reference_time=clock)
+    arena_universe_policy = None if stock_only else read_arena_universe_policy(journal, reference_time=clock)
+    favorites, held, names = _catalog_for_close(journal, owner)
+    universe = sorted(favorites | held)
+    if not universe:
+        return SavedCloseReportResult(status="empty", session=session)
+    snapshots = _read_close_snapshots(journal, owner, universe,
+                                      _sessions(session, universe, clock, methods=include_methods))
+    report = build_saved_close_report(snapshots,
         favorite_tickers=favorites, held_tickers=held, company_names=names, reference_time=clock,
-        arena_universe_policy=arena_universe_policy, arena_policy_owner=owner)
+        arena_universe_policy=arena_universe_policy, arena_policy_owner=owner,
+        include_methods=include_methods)
+    if stock_only:
+        # A Stock digest must never replace a pinned Arena decision baseline or
+        # use its authorization as a prerequisite to reach SMTP.
+        report = seal_daily_score_report({**report, "review_mode": "stock_close_digest",
+            "arena_quality": {**report["arena_quality"], "authorized": False},
+            "saved_close_report": {**report["saved_close_report"], "status": "stock_only"}})
     identifier = report["report_id"]
     previous = journal.get_daily_score_report(identifier)
     if previous is not None and previous != report:
