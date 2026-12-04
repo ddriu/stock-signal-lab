@@ -13,19 +13,33 @@ on:
       timezone: "Europe/Madrid"
     - cron: "35 16 * * 1-5"
       timezone: "Europe/Madrid"
+  # GitHub can miss an individual cron. Use the end of the scheduled Stock
+  # run as a second wake-up, including when that run fails. Do not consume any
+  # outputs or artifacts from it: Arena reads and verifies its own evidence.
+  workflow_run:
+    workflows: ["Enviar alertas diarias"]
+    types: [completed]
+    branches: [main]
 
-concurrency:
-  group: stock-signal-lab-arena-close-mail
-  cancel-in-progress: false
+permissions:
+  contents: read
 
 jobs:
   recover-arena:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name != 'workflow_run' ||
+        (github.event.workflow_run.event == 'schedule' &&
+         github.event.workflow_run.head_repository.full_name == github.repository))
+    concurrency:
+      group: stock-signal-lab-arena-close-mail
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    permissions:
-      contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"

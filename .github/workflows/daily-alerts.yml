@@ -20,6 +20,8 @@ concurrency:
 
 jobs:
   send-alerts:
+    # A branch used for QA must never use live mail transport.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:

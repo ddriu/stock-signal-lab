@@ -124,7 +124,7 @@ def test_supabase_latest_is_one_bounded_owner_filtered_read(monkeypatch, json_st
     monkeypatch.setattr(journal, "_request", request)
     assert journal.get_latest_daily_score_report() == original
     assert calls == [("GET", {
-        "endpoint": "https://example.supabase.co/rest/v1/daily_score_reports",
+        "endpoint": "https://example.supabase.co/rest/v1/daily_score_report_archive",
         "params": {"owner": "eq.alice", "select": "owner,report_id,market_date,report_json",
                    "order": "market_date.desc,created_at.desc,report_id.desc", "limit": "1"},
     })]

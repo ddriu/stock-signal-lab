@@ -559,6 +559,23 @@ def test_recovery_workflow_is_arena_only_with_a_separate_delivery_lock():
     assert "  push:" not in workflow
 
 
+def test_arena_wakes_after_a_trusted_scheduled_stock_run_even_if_it_failed():
+    from pathlib import Path
+    workflows = Path(__file__).parents[1] / ".github/workflows"
+    arena = (workflows / "arena-mail-recovery.yml").read_text()
+    stock = (workflows / "daily-alerts.yml").read_text()
+    stock_name = stock.splitlines()[0].removeprefix("name: ")
+    assert f'workflows: ["{stock_name}"]' in arena
+    assert "types: [completed]" in arena and "branches: [main]" in arena
+    job_guard = arena.split("    if: >-", 1)[1].split("    concurrency:", 1)[0]
+    assert "github.ref == 'refs/heads/main'" in job_guard
+    assert "github.event.workflow_run.event == 'schedule'" in job_guard
+    assert "github.event.workflow_run.head_repository.full_name == github.repository" in job_guard
+    assert "conclusion" not in job_guard
+    assert "download-artifact" not in arena and "head_sha" not in arena
+    assert "if: github.ref == 'refs/heads/main'" in stock
+
+
 def test_unverified_report_never_reads_mail_credentials_or_calls_arena(mail_case):
     mail_case.report_verified = False
     assert arena_mail.send_arena_digest(expected_session=REPORT_DAY) == "omitted_unverified_report"

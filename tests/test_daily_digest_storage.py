@@ -3,6 +3,7 @@ import hashlib
 import json
 import sqlite3
 import pytest
+from src.daily_digest import seal_daily_score_report
 from src.daily_digest_storage import normalized_digest_report
 from src.journal import TradingJournal
 from src.supabase_journal import JournalStorageError, SupabaseTradingJournal
@@ -70,7 +71,7 @@ class Response:
 def test_supabase_atomic_claim_filters_owner_and_requires_confirmation(monkeypatch):
     journal = SupabaseTradingJournal("https://example.supabase.co", "sb_secret_test", "a")
     calls = []
-    responses = [Response([{"owner": "a", "delivery_key": "a" * 64}]), Response([]), Response({})]
+    responses = [Response(True), Response(False), Response({})]
     def request(method, **kwargs):
         calls.append((method, kwargs))
         return responses.pop(0)
@@ -78,9 +79,9 @@ def test_supabase_atomic_claim_filters_owner_and_requires_confirmation(monkeypat
     assert journal.claim_daily_digest("a" * 64, "2026-10-23", "b" * 64)
     assert not journal.claim_daily_digest("a" * 64, "2026-10-23", "b" * 64)
     journal.finish_daily_digest("a" * 64, "sent")
-    assert calls[0][1]["json"]["owner"] == "a"
-    assert calls[0][1]["params"]["on_conflict"] == "owner,delivery_key"
-    assert "ignore-duplicates" in calls[0][1]["headers"]["Prefer"]
+    assert calls[0] == ("POST", {"endpoint": "https://example.supabase.co/rest/v1/rpc/claim_daily_digest_delivery",
+        "json": {"p_owner": "a", "p_delivery_key": "a" * 64,
+                 "p_market_date": "2026-10-23", "p_report_id": "b" * 64}})
     assert calls[2][1]["params"] == {"owner": "eq.a", "delivery_key": "eq." + "a" * 64, "status": "eq.reserved"}
     monkeypatch.setattr(journal, "_request", lambda *a, **k: Response(None))
     with pytest.raises(JournalStorageError, match="reserva"):
@@ -90,16 +91,49 @@ def test_supabase_atomic_claim_filters_owner_and_requires_confirmation(monkeypat
 def test_supabase_immutable_report_lookup_never_reads_other_owner(monkeypatch):
     journal = SupabaseTradingJournal("https://example.supabase.co", "sb_secret_test", "a")
     original = report()
+    row = {"owner": "a", "report_id": original["report_id"], "market_date": original["as_of"],
+           "report_json": original}
     calls = []
     def request(method, **kwargs):
         calls.append((method, kwargs))
-        return Response([] if method == "POST" else [{"report_json": original}])
+        return Response([] if method == "POST" else [row])
     monkeypatch.setattr(journal, "_request", request)
     assert journal.save_daily_score_report(original) == original["report_id"]
     assert calls[0][1]["json"]["owner"] == "a"
+    assert calls[0][1]["endpoint"].endswith("/daily_score_reports")
     assert calls[1][1]["params"]["owner"] == "eq.a"
+    assert calls[1][1]["endpoint"].endswith("/daily_score_report_archive")
+    monkeypatch.setattr(journal, "_request", lambda *a, **k: Response([{**row, "owner": "b"}]))
+    with pytest.raises(JournalStorageError, match="propietario"):
+        journal.get_daily_score_report(original["report_id"])
     monkeypatch.setattr(journal, "_request", lambda *a, **k: Response([]))
     assert journal.get_daily_score_report(original["report_id"]) is None
+
+
+def test_stock_archive_does_not_post_to_arena_policy_guard(monkeypatch):
+    journal = SupabaseTradingJournal("https://example.supabase.co", "sb_secret_test", "a")
+    stock = seal_daily_score_report({**report(), "review_mode": "stock_close_digest",
+        "saved_close_report": {"status": "stock_only"}, "arena_quality": {"authorized": False}})
+    row = {"owner": "a", "report_id": stock["report_id"], "market_date": stock["as_of"], "report_json": stock}
+    calls = []
+
+    def request(method, **kwargs):
+        table = kwargs["endpoint"].split("/")[-1]
+        calls.append((method, table))
+        if method == "POST" and table == "daily_score_reports":
+            raise JournalStorageError("El informe requiere la auditoría vigente del universo de Arena.")
+        if method == "POST":
+            assert kwargs["json"] == row
+        else:
+            assert kwargs["params"]["owner"] == "eq.a"
+        return Response([] if table == "daily_score_reports" or method == "POST" else [row])
+
+    monkeypatch.setattr(journal, "_request", request)
+    assert journal.save_daily_score_report(stock) == stock["report_id"]
+    assert journal.get_latest_daily_score_report() == stock
+    assert journal.get_latest_daily_score_report(for_arena=True) is None
+    assert calls == [("POST", "stock_close_reports"), ("GET", "daily_score_report_archive"),
+                     ("GET", "daily_score_report_archive"), ("GET", "daily_score_reports")]
 
 
 def test_report_nan_or_wrong_date_or_wrong_identity_rejected():

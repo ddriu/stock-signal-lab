@@ -1389,8 +1389,9 @@ class SupabaseTradingJournal:
 
     def save_daily_score_report(self, report: dict[str, object]) -> str:
         identifier, market_date, payload = normalized_digest_report(report)
+        table = "stock_close_reports" if report.get("review_mode") == "stock_close_digest" else "daily_score_reports"
         self._request(
-            "POST", endpoint=f"{self.url}/rest/v1/daily_score_reports",
+            "POST", endpoint=f"{self.url}/rest/v1/{table}",
             params={"on_conflict": "owner,report_id"},
             headers={**self.headers, "Prefer": "resolution=ignore-duplicates,return=representation"},
             json={"owner": self.owner, "report_id": identifier,
@@ -1404,26 +1405,24 @@ class SupabaseTradingJournal:
     def get_daily_score_report(self, report_id: str) -> dict[str, object] | None:
         identifier = digest_identifier(report_id)
         rows = self._request(
-            "GET", endpoint=f"{self.url}/rest/v1/daily_score_reports",
+            "GET", endpoint=f"{self.url}/rest/v1/daily_score_report_archive",
             params={"owner": f"eq.{self.owner}", "report_id": f"eq.{identifier}",
-                    "select": "report_json", "limit": "1"},
+                    "select": "owner,report_id,market_date,report_json", "limit": "1"},
         ).json()
         if not isinstance(rows, list) or len(rows) > 1:
             raise JournalStorageError("El informe guardado no tiene un formato válido.")
         if not rows:
             return None
-        report = rows[0].get("report_json")
-        if isinstance(report, str):
-            report = json.loads(report)
-        normalized_digest_report(report)
+        report = self._daily_score_report_from_row(rows[0])
         if report.get("report_id") != identifier:
             raise JournalStorageError("La versión del informe guardado no coincide.")
         return report
 
     def get_latest_daily_score_report(self, *, for_arena=False) -> dict[str, object] | None:
         """Fetch only this owner's latest immutable report, never raw analysis."""
+        table = "daily_score_reports" if for_arena else "daily_score_report_archive"
         rows = self._request(
-            "GET", endpoint=f"{self.url}/rest/v1/daily_score_reports",
+            "GET", endpoint=f"{self.url}/rest/v1/{table}",
             params={"owner": f"eq.{self.owner}",
                     "select": "owner,report_id,market_date,report_json",
                     "order": "market_date.desc,created_at.desc,report_id.desc", "limit": "1",
@@ -1434,7 +1433,9 @@ class SupabaseTradingJournal:
             raise JournalStorageError("El informe guardado no tiene un formato válido.")
         if not rows:
             return None
-        row = rows[0]
+        return self._daily_score_report_from_row(rows[0])
+
+    def _daily_score_report_from_row(self, row) -> dict[str, object]:
         if not isinstance(row, dict) or row.get("owner") != self.owner:
             raise JournalStorageError("No se pudo verificar el propietario del informe.")
         try:
@@ -1452,20 +1453,14 @@ class SupabaseTradingJournal:
         key = digest_identifier(delivery_key)
         session = digest_market_date(market_date)
         identifier = digest_identifier(report_id)
-        rows = self._request(
-            "POST", endpoint=f"{self.url}/rest/v1/daily_digest_deliveries",
-            params={"on_conflict": "owner,delivery_key"},
-            headers={**self.headers, "Prefer": "resolution=ignore-duplicates,return=representation"},
-            json={"owner": self.owner, "delivery_key": key,
-                  "market_date": session, "report_id": identifier, "status": "reserved"},
+        result = self._request(
+            "POST", endpoint=f"{self.url}/rest/v1/rpc/claim_daily_digest_delivery",
+            json={"p_owner": self.owner, "p_delivery_key": key,
+                  "p_market_date": session, "p_report_id": identifier},
         ).json()
-        if rows == []:
-            return False
-        if (not isinstance(rows, list) or len(rows) != 1
-                or rows[0].get("owner") != self.owner
-                or rows[0].get("delivery_key") != key):
+        if type(result) is not bool:
             raise JournalStorageError("No se pudo confirmar la reserva del correo; no se enviará.")
-        return True
+        return result
 
     def get_daily_digest_status(self, delivery_key: str) -> str | None:
         key = digest_identifier(delivery_key)

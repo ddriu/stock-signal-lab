@@ -1,7 +1,7 @@
 // Synthetic, isolated Postgres QA. Never connects to a backend or sends mail.
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
-import {readFile} from 'node:fs/promises';
+import {readFile, readdir} from 'node:fs/promises';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 
@@ -19,13 +19,10 @@ await db.exec(`
   grant usage on schema arena_private to service_role;
   create table arena_private.league(id boolean primary key,state jsonb,lease uuid);
   alter table arena_private.league enable row level security;
-  create table public.daily_score_reports(owner text,report_id text,market_date date,
-    report_json jsonb,created_at timestamptz,primary key(owner,report_id));
   create table public.favorites(owner text,ticker text);
   create table public.operations(id integer,value text);
   insert into public.operations values(1,'preserved');
   insert into public.favorites values('ddriu','GOOD'),('ddriu','PENDING'),('synthetic-other','OTHER');
-  grant select,insert on public.daily_score_reports to service_role;
   grant select on public.favorites to service_role;
   insert into arena_private.league values(true,
     '{"rounds":[{"day":"2001-01-01"}],"pending":{"plans":{"synthetic":{}}},
@@ -68,6 +65,7 @@ await db.exec(`
   revoke all on function arena_private.cloud_request(text,text,uuid,jsonb) from public,anon,authenticated;
   grant execute on function arena_private.cloud_request(text,text,uuid,jsonb) to service_role;
 `);
+await db.exec(await migration('20261026095043_daily_score_reports_delivery.sql'));
 const before = async () => ({
   league:(await db.query('select * from arena_private.league')).rows,
   favorites:(await db.query('select * from public.favorites order by owner,ticker')).rows,
@@ -161,10 +159,96 @@ assert.equal(result.arena_universe.policy.policy_id,fixtures.policy.policy_id);
 
 // The real core shape exports GOOD and a numeric-score, growth-incomplete
 // PENDING. Only the exact approved pending set can be filtered from raw output.
-await insertReport(fixtures.growth_pending);
+const arenaBaseline = await insertReport(fixtures.growth_pending);
 result=await signals();
 assert.deepEqual(result.signals.map(s=>s.ticker),['GOOD']);
 assert.deepEqual(result.arena_universe.pending[0].codes,['growth_incomplete']);
+
+// Reproduce the actual December 3 closure failure under the hosted policy.
+const stock = clone(fixtures.strict);
+delete stock.arena_universe;
+stock.review_mode = 'stock_close_digest';
+stock.saved_close_report = {status:'stock_only'};
+stock.arena_quality.authorized = false;
+await assert.rejects(() => insertReport(stock), {code:'P0001',message:/requiere la auditoría vigente/});
+
+const oldKey = '1'.repeat(64), newKey = '2'.repeat(64), extraKey = '3'.repeat(64);
+const insertLegacyClaim = (key,id) => db.query(`insert into public.daily_digest_deliveries
+  (owner,delivery_key,market_date,report_id) values('ddriu',$1,'2026-11-23',$2)`,[key,id]);
+await insertLegacyClaim(oldKey,arenaBaseline.report_id);
+await db.query("update public.daily_digest_deliveries set status='sent' where delivery_key=$1",[oldKey]);
+// Owners who did not opt into verified-only could already have Stock briefs.
+const historicStock = {...stock,report_id:'b'.repeat(64)};
+await db.query(`insert into public.daily_score_reports(owner,report_id,market_date,report_json)
+  values('other',$1,'2026-11-23',$2)`,[historicStock.report_id,historicStock]);
+await db.exec('reset role');
+const oldArchive = await before();
+const oldLedger = (await db.query('select owner,delivery_key,report_id,status from public.daily_digest_deliveries')).rows;
+const migrations = await readdir(path.join(root,'supabase/migrations'));
+const isolation = migrations.find(name => name.endsWith('_stock_close_delivery_isolation.sql'));
+assert.ok(isolation,'Stock closing archive migration must exist');
+// Old Supabase projects may have automatic grants even for new table/view rows.
+await db.exec('alter default privileges in schema public grant all on tables to service_role,anon,authenticated');
+await db.exec(await migration(isolation));
+assert.deepEqual(await before(),oldArchive,'Migration must not rewrite reports, rounds, favorites or operations');
+assert.deepEqual((await db.query('select owner,delivery_key,report_id,status from public.daily_digest_deliveries')).rows,oldLedger);
+assert.equal((await db.query("select relrowsecurity from pg_class where oid='public.stock_close_reports'::regclass")).rows[0].relrowsecurity,true);
+assert.ok((await db.query("select reloptions from pg_class where oid='public.daily_score_report_archive'::regclass")).rows[0]
+  .reloptions.includes('security_invoker=true'));
+
+await db.exec('set role service_role');
+const insertStock = async (value, owner='ddriu') => {
+  const report = clone(value);
+  report.report_id = createHash('sha256').update(JSON.stringify(report)+String(++serial)).digest('hex');
+  await db.query(`insert into public.stock_close_reports(owner,report_id,market_date,report_json)
+    values($1,$2,'2026-11-23',$3)`,[owner,report.report_id,report]);
+  return report;
+};
+const stockSaved = await insertStock(stock);
+await assert.rejects(() => insertStock({...stock,arena_quality:{...stock.arena_quality,authorized:true}}),/check constraint/);
+await assert.rejects(() => insertStock(fixtures.verified),/check constraint/);
+await assert.rejects(() => insertReport(stock),/auditoría vigente|check constraint/);
+// Even without a policy the wrong physical archive must reject a new Stock row.
+await assert.rejects(() => db.query(`insert into public.daily_score_reports(owner,report_id,market_date,report_json)
+  values('other',$1,'2026-11-23',$2)`,[stockSaved.report_id,stockSaved]),/not_stock_digest/);
+await assert.rejects(() => insertReport(fixtures.strict), {code:'P0001',message:/requiere la auditoría vigente/});
+assert.equal((await signals()).id,arenaBaseline.report_id,'Stock must not become the Arena baseline');
+const readById = async (owner,id) => (await db.query(`select report_json from public.daily_score_report_archive
+  where owner=$1 and report_id=$2`,[owner,id])).rows.map(row=>row.report_json);
+assert.deepEqual(await readById('ddriu',stockSaved.report_id),[stockSaved]);
+assert.deepEqual(await readById('ddriu',arenaBaseline.report_id),[arenaBaseline]);
+assert.deepEqual(await readById('other',historicStock.report_id),[historicStock]);
+assert.deepEqual(await readById('other',stockSaved.report_id),[]);
+await assert.rejects(() => db.query('update public.stock_close_reports set market_date=current_date'),/permission denied/);
+await assert.rejects(() => db.query('delete from public.stock_close_reports'),/permission denied/);
+
+const claim = async (owner,key,id,session='2026-11-23') => (await db.query(`select
+  public.claim_daily_digest_delivery($1,$2,$3,$4) as claimed`,[owner,key,session,id])).rows[0].claimed;
+assert.equal(await claim('ddriu',oldKey,stockSaved.report_id),false,'Old reservation still wins across stores');
+assert.equal(await claim('ddriu',newKey,stockSaved.report_id),true);
+assert.equal(await claim('ddriu',newKey,stockSaved.report_id),false);
+assert.equal(await claim('ddriu',newKey,arenaBaseline.report_id),false);
+const claimed = (await db.query(`select report_id,stock_report_id,status from public.daily_digest_deliveries
+  where delivery_key=$1`,[newKey])).rows[0];
+assert.deepEqual(claimed,{report_id:null,stock_report_id:stockSaved.report_id,status:'reserved'});
+await db.query("update public.daily_digest_deliveries set status='uncertain' where delivery_key=$1",[newKey]);
+assert.equal(await claim('ddriu',newKey,stockSaved.report_id),false,'Ambiguous SMTP is never retried automatically');
+await assert.rejects(() => claim('other',extraKey,stockSaved.report_id),/foreign key/);
+await assert.rejects(() => claim('ddriu',extraKey,stockSaved.report_id,'2026-11-22'),/foreign key/);
+assert.equal(await claim('ddriu',extraKey,arenaBaseline.report_id),true);
+assert.equal(await claim('ddriu',extraKey,arenaBaseline.report_id),false);
+await insertLegacyClaim('4'.repeat(64),arenaBaseline.report_id);
+await db.exec('reset role');
+for (const role of ['anon','authenticated']) {
+  await db.exec(`set role ${role}`);
+  await assert.rejects(() => db.query('select * from public.stock_close_reports'),/permission denied/);
+  await assert.rejects(() => readById('ddriu',stockSaved.report_id),/permission denied/);
+  await assert.rejects(() => claim('ddriu',newKey,stockSaved.report_id),/permission denied/);
+  await db.exec('reset role');
+}
+await db.exec('set role service_role');
+console.log('PASS Stock archive works under verified-only Arena policy, preserves signal baseline and shares the at-most-once ledger (PGlite synthetic).');
+
 for (const mode of ['extra','duplicate','missing','wrong_id']) {
   await setMode(mode);
   await assert.rejects(() => signals(),/exportación|universo|informe|señales/);
