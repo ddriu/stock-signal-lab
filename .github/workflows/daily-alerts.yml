@@ -13,6 +13,12 @@ on:
       timezone: "Europe/Madrid"
     - cron: "49 7,10 * * 2-6"
       timezone: "Europe/Madrid"
+  # Wake the independent mail check when the trusted automatic Radar job ends.
+  # This reads persisted evidence only, not the upstream runner's artifacts.
+  workflow_run:
+    workflows: ["Radar · revisar cierres automáticamente"]
+    types: [completed]
+    branches: [main]
 
 concurrency:
   group: stock-signal-lab-stock-close-mail
@@ -21,7 +27,11 @@ concurrency:
 jobs:
   send-alerts:
     # A branch used for QA must never use live mail transport.
-    if: github.ref == 'refs/heads/main'
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name != 'workflow_run' ||
+        (github.event.workflow_run.event == 'schedule' &&
+         github.event.workflow_run.head_repository.full_name == github.repository))
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -30,6 +40,8 @@ jobs:
     steps:
       - name: Descargar código
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Configurar Python
         uses: actions/setup-python@v5

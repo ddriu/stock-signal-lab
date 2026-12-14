@@ -70,6 +70,19 @@ def test_workflow_has_an_independent_persisted_stock_close_runner():
     assert "  push:" not in workflow
 
 
+def test_stock_mail_wakes_on_completion_of_trusted_scheduled_radar():
+    from pathlib import Path
+    workflows = Path(__file__).parents[1] / ".github/workflows"
+    stock = (workflows / "daily-alerts.yml").read_text()
+    radar_name = (workflows / "radar-close-cycle.yml").read_text().splitlines()[0].removeprefix("name: ")
+    assert f'workflows: ["{radar_name}"]' in stock
+    assert "types: [completed]" in stock and "branches: [main]" in stock
+    assert "github.ref == 'refs/heads/main'" in stock
+    assert "github.event.workflow_run.event == 'schedule'" in stock
+    assert "github.event.workflow_run.head_repository.full_name == github.repository" in stock
+    assert "download-artifact" not in stock and "head_sha" not in stock
+
+
 def test_enabled_late_catchup_delivers_exact_archived_id_without_normal_runner(monkeypatch, capsys):
     monkeypatch.setenv("GITHUB_EVENT_NAME", "schedule")
     monkeypatch.setenv("GITHUB_REPOSITORY_OWNER", "synthetic-owner")

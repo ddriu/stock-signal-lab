@@ -704,8 +704,10 @@ def render_daily_score_email(report: Mapping[str, object], *, app_url: str = APP
 
 
 def _render_methods_close_email(report, rows, url, subject):
-    from src.digest_methods import methods_email
+    from src.digest_methods import methods_coverage_partial, methods_email
 
+    if methods_coverage_partial(rows):
+        subject += " · cobertura parcial"
     lines, blocks = methods_email(rows)
     held = [row for row in rows if row.get("held")]
     if held:
@@ -714,9 +716,11 @@ def _render_methods_close_email(report, rows, url, subject):
             reading = daily_score_reading(row)
             sample.append(f"{row['ticker']} · {row.get('position_review') or reading['decision']} "
                           f"· cierre {row.get('session') or 'N/D'}")
-        lines.extend(["Cartera · seguimiento de posiciones", *sample, ""])
-        blocks.extend(["<h2 style='font-size:17px'>Cartera · seguimiento</h2>",
-                       "<p>" + "<br>".join(escape(line) for line in sample) + "</p>"])
+        heading = "Tu cartera · no son entradas nuevas"
+        lines.extend([heading, *sample, ""])
+        blocks.extend([f"<h2 style='font-size:18px'>{heading}</h2>",
+                       "<ul style='padding-left:22px'>" + "".join(
+                           f"<li>{escape(line)}</li>" for line in sample) + "</ul>"])
     virtual = virtual_tracking_lines(report.get("virtual_tracking"))
     if virtual:
         lines.extend(["Laboratorio virtual", *virtual, ""])
@@ -726,7 +730,9 @@ def _render_methods_close_email(report, rows, url, subject):
                   "No se ejecutan órdenes.")
     identifier = _text(report.get("report_id"))
     lines.extend([disclaimer, "Ver todas las empresas y el informe exacto: " + url, "Informe: " + identifier])
-    html = ("<!doctype html><html lang='es'><body style='margin:0;font:14px/1.45 Arial,sans-serif'>"
+    html = ("<!doctype html><html lang='es'><head><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1'></head>"
+            "<body style='margin:0;font:15px/1.5 Arial,sans-serif'>"
             "<div style='max-width:560px;margin:0 auto;padding:16px'>"
             f"<h1 style='font-size:19px'>{escape(subject)}</h1>" + "".join(blocks)
             + f"<p>{escape(disclaimer)}</p><p><a href='{escape(url, quote=True)}'>Ver todas y el informe exacto</a></p>"

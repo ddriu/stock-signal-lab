@@ -71,67 +71,73 @@ def _failure_code(response):
     return "http_error"
 
 
+def _arena_mail_body(subject, intro, groups, note, link_label, url):
+    """Same short, structured information for HTML and plain-text readers."""
+    plain = [subject, *intro, ""]
+    blocks = [
+        "<!doctype html><html lang='es'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'></head>"
+        "<body style='margin:0;color:#17253c;background:#ffffff;font:15px/1.5 Arial,sans-serif'>"
+        "<div style='max-width:560px;margin:0 auto;padding:16px'>",
+        f"<h1 style='font-size:21px;margin:0 0 8px'>{escape(subject)}</h1>",
+        *(f"<p style='margin:4px 0'>{escape(line)}</p>" for line in intro),
+    ]
+    for name, items in groups:
+        plain.extend([name, *(f"  {label}: {value}" for label, value in items), ""])
+        blocks.extend(["<div style='border:1px solid #d5e0e9;border-radius:8px;margin:12px 0;padding:10px 12px'>",
+                       f"<h2 style='font-size:17px;margin:0 0 4px'>{escape(name)}</h2>",
+                       *(f"<p style='margin:4px 0'><strong>{escape(label)}:</strong> {escape(value)}</p>"
+                         for label, value in items), "</div>"])
+    plain.extend([note, f"{link_label}: {url}"])
+    blocks.extend([f"<p>{escape(note)}</p>",
+                   f"<p><a href='{escape(url, quote=True)}'>{escape(link_label)}</a></p>",
+                   "</div></body></html>"])
+    return subject, "\n".join(plain), "".join(blocks)
+
+
+def _usd(value, *, signed=False):
+    amount = f"{value:+.2f}" if signed else f"{value:.2f}"
+    return amount.replace(".", ",") + " USD"
+
+
+def _arena_plan_actions(plan):
+    buys, sells = [], []
+    reason = None
+    for order in plan["orders"]:
+        ticker = str(order["ticker"])
+        if order["action"] == "buy":
+            buys.append(f"{ticker} ({_usd(order['usd'])})")
+        elif order["action"] == "sell":
+            sells.append(ticker)
+        else:
+            raise ValueError("La orden prevista no tiene una acción válida.")
+        if reason is None:
+            excerpt = " ".join(str(order.get("reason") or "").split())
+            if excerpt:
+                reason = (f"Motivo · {ticker}", excerpt if len(excerpt) <= 100 else excerpt[:99].rstrip() + "…")
+    actions = []
+    if buys:
+        actions.append(("Compra", " · ".join(buys)))
+    if sells:
+        actions.append(("Vende", ", ".join(sells) + " (posición completa en cada valor)"))
+    if not actions:
+        return [("Mantiene", "Cartera sin órdenes nuevas.")]
+    if reason:
+        actions.append(reason)
+    return actions
+
+
 def render_digest(digest):
     if digest.get("mode") == "status":
         return render_status_digest(digest)
-    opening = datetime.fromisoformat(digest["open_at"]).astimezone(
-        ZoneInfo("Europe/Madrid")
-    )
-    subject = f"Arena DDRIU · decisiones del {opening:%d/%m/%Y}"
-    lines = [
-        f"Informe de Stock Signal Lab del {digest['report_day']}.",
-        f"Próxima sesión: {opening:%d/%m/%Y a las %H:%M}, hora peninsular.",
-        f"Clasificación de la liga (comisión simulada: {digest['fee_percent']:g} % por orden).",
-        "",
-    ]
-    entries = digest["standings"]
-    if all(entry.get("invested_total") is not None for entry in entries):
-        invested = sum(entry["invested_total"] for entry in entries)
-        value = sum(entry["market_value"] for entry in entries)
-        lines.extend([f"Total invertido en posiciones abiertas: {invested:.2f} USD (incluye comisiones).",
-                      f"Valor conjunto al último cierre: {value:.2f} USD.", ""])
-    for rank, entry in enumerate(digest["standings"], 1):
-        lines.append(
-            f"{rank}. {entry['name']} · mercado acumulado {entry['market_pnl']:+.2f} USD"
-            f" · saldo {entry['equity']:.2f} USD · efectivo {entry['cash']:.2f} USD"
-        )
-        if entry["day_pnl"] is not None:
-            lines.append(
-                f"   Último cierre: {entry['day_pnl']:+.2f} USD de mercado"
-                f" · incentivo {entry['day_bonus']:+.2f} USD"
-            )
-        else:
-            lines.append("   Sin una jornada de liga liquidada para la fecha del informe.")
-        if entry.get("invested_total") is not None:
-            lines.append(f"   Invertido en posiciones abiertas: {entry['invested_total']:.2f} USD"
-                         f" · valor al cierre {entry['market_value']:.2f} USD")
-        if "positions" in entry:
-            if not entry["positions"]:
-                lines.append("   Posiciones abiertas: ninguna.")
-            for position in entry["positions"]:
-                units = position.get("units")
-                quantity = f"{units:.8f} acciones" if units is not None else "cantidad sin dato"
-                cost = position.get("cost_basis")
-                cost_text = f"{cost:.2f} USD" if cost is not None else "sin dato"
-                price = position.get("entry_price")
-                price_text = f"{price:.8f} USD" if price is not None else "sin dato"
-                lines.append(
-                    f"   {position['ticker']} · {quantity} · compra media {price_text}"
-                    f" · invertido {cost_text} · valor al cierre {position['value']:.2f} USD"
-                    f" ({position['valuation_date']})"
-                )
-        lines.append("   Decisiones para la próxima sesión:")
-        orders = entry["plan"]["orders"]
-        if not orders:
-            lines.append("   Mantener la cartera.")
-        for order in orders:
-            detail = (f"Comprar {order['ticker']} por {order['usd']:.2f} USD"
-                      if order["action"] == "buy" else f"Vender toda la posición en {order['ticker']}")
-            lines.append(f"   {detail}. {order['reason']}")
-        lines.append("")
-    lines.extend(["Importes y órdenes de la liga simulada.", ARENA + "/#decisiones"])
-    plain = "\n".join(lines)
-    return subject, plain, "<pre>" + escape(plain) + "</pre>"
+    opening = datetime.fromisoformat(digest["open_at"]).astimezone(ZoneInfo("Europe/Madrid"))
+    subject = f"Arena DDRIU · plan del {opening:%d/%m/%Y}"
+    intro = [f"Plan simulado para la apertura del {opening:%d/%m/%Y a las %H:%M} (Madrid).",
+             f"Basado en el cierre guardado del {digest['report_day']}."]
+    groups = [(entry["name"], _arena_plan_actions(entry["plan"])) for entry in digest["standings"]]
+    return _arena_mail_body(subject, intro, groups,
+        "Órdenes previstas, no ejecutadas; sujetas al efectivo y a los límites de la liga.",
+        "Ver planes, carteras y comisiones en Arena", ARENA + "/#decisiones")
 
 
 def render_status_digest(digest):
@@ -139,21 +145,12 @@ def render_status_digest(digest):
     report_day = date.fromisoformat(digest["report_day"])
     subject = f"Arena DDRIU · estado y cierre del {report_day:%d/%m/%Y}"
     last = digest.get("last_session_day")
-    lines = [f"Informe guardado de Stock Signal Lab: {report_day:%d/%m/%Y}.",
-             "Recuperación del correo: resumen de estado, no señales de entrada actuales.",
-             f"Última ronda liquidada: {last or 'ninguna'}.",
-             "No hay decisiones nuevas en este correo. La apertura ya pasó; no se inventan operaciones retrospectivas.", ""]
-    for rank, entry in enumerate(digest["standings"], 1):
-        lines.append(f"{rank}. {entry['name']} · mercado acumulado {entry['market_pnl']:+.2f} USD"
-                     f" · saldo {entry['equity']:.2f} USD · efectivo {entry['cash']:.2f} USD")
-        for position in entry.get("positions", []):
-            units = position.get("units")
-            quantity = f"{units:.8f} acciones" if units is not None else "cantidad sin dato"
-            lines.append(f"   {position['ticker']} · {quantity} · valor {position['value']:.2f} USD"
-                         f" al {position['valuation_date']}")
-    lines.extend(["", "Carteras y operaciones exclusivamente simuladas.", ARENA + "/#decisiones"])
-    plain = "\n".join(lines)
-    return subject, plain, "<pre>" + escape(plain) + "</pre>"
+    intro = ["Resumen de estado. No hay decisiones nuevas: la apertura ya pasó.",
+             f"Cierre de Stock Signal Lab: {report_day:%d/%m/%Y}. Última ronda liquidada: {last or 'ninguna'}."]
+    groups = [(entry["name"], [("Mercado acumulado", _usd(entry["market_pnl"], signed=True))])
+              for entry in digest["standings"]]
+    return _arena_mail_body(subject, intro, groups, "Carteras y operaciones exclusivamente simuladas.",
+        "Ver clasificación y rondas guardadas en Arena", ARENA + "/")
 
 
 def send_arena_digest(expected_session=None, *, report_id=None, recovery_summary=False):

@@ -1,8 +1,9 @@
 """Independent scheduled delivery from saved, explicitly dated closes."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import os
+from time import sleep
 from zoneinfo import ZoneInfo
 
 import exchange_calendars
@@ -15,6 +16,11 @@ from src.radar_review import RadarReview
 from src.saved_close_report import archive_saved_close_report, latest_completed_us_session
 from src.saved_digest_delivery import send_saved_close_digest
 from src.storage import GROUP_PORTFOLIO_OWNER, create_journal, load_supabase_config
+
+
+REVIEW_GRACE = timedelta(hours=3)
+MAX_CUTOFF_WAIT_SECONDS = 180
+PENDING_AT_CUTOFF = frozenset({"pending_review", "pending_data"})
 
 
 def closing_target(now):
@@ -48,7 +54,7 @@ def deliver_owner(journal, group, *, now, sender=None):
     # Give a current, pending queue time to finish. With a sustained outage,
     # allow a clearly partial digest later, but never claim an empty archive.
     clock = pd.Timestamp(now)
-    if (clock < close + pd.Timedelta(hours=3) and review and review.pending
+    if (clock < close + REVIEW_GRACE and review and review.pending
             and review.mode == "analysis" and review.sessions
             and session in review.sessions.values()):
         return "pending_review"
@@ -71,9 +77,14 @@ def _record(status, session):
     print(f"Stock Signal Lab · cierre {session} · estado={status}.")
     path = os.getenv("GITHUB_STEP_SUMMARY")
     if path:
+        detail = {
+            "pending_review": "Pendiente: hay una revisión abierta; no se ha intentado el envío.",
+            "pending_data": "Pendiente: faltan observaciones verificadas para enviar el resumen.",
+            "smtp_accepted": "Aceptado por el servidor de correo; no acredita recepción en bandeja.",
+            "accepted_previously": "Aceptado en un intento anterior; no se ha reenviado.",
+        }.get(status, "Este estado no acredita recepción en bandeja.")
         with open(path, "a", encoding="utf-8") as output:
-            output.write(f"\nStock Signal Lab · cierre **{session}** · `{status}`. "
-                         "Aceptación SMTP no acredita recepción en bandeja.\n")
+            output.write(f"\nStock Signal Lab · cierre **{session}** · `{status}`. {detail}\n")
 
 
 def main():
@@ -82,7 +93,7 @@ def main():
             or load_supabase_config() is None):
         _record("omitted_unscoped", "N/D")
         return 1
-    state, session, _ = closing_target(clock)
+    state, session, close = closing_target(clock)
     if state != "due":
         _record(state, session)
         return 0
@@ -95,18 +106,37 @@ def main():
     if not preferences:
         _record("omitted_no_enabled_recipients", session)
     errors = 0
-    for preference in preferences:
+
+    def attempt(preference, reference_time):
+        nonlocal errors
         try:
             journal = create_journal(preference.owner)
             if journal.owner != preference.owner or journal.owner == GROUP_PORTFOLIO_OWNER:
                 raise ValueError("Wrong owner scope")
-            status = deliver_owner(journal, group, now=clock)
+            status = deliver_owner(journal, group, now=reference_time)
         except Exception as exc:
             status = "pending_error_" + type(exc).__name__
             errors += 1
         else:
             errors += status in {"accepted_unconfirmed", "unconfirmed_not_retried"}
         _record(status, session)
+        return status
+
+    deferred = [preference for preference in preferences
+                if attempt(preference, clock) in PENDING_AT_CUTOFF]
+    cutoff = close + REVIEW_GRACE
+    # A scheduler can start just before the cutoff and miss the next wake-up.
+    # Keep one nearby retry in the same job, only for owners not yet sent.
+    if deferred and clock < cutoff:
+        remaining = (cutoff - datetime.now(timezone.utc)).total_seconds()
+        if remaining <= MAX_CUTOFF_WAIT_SECONDS:
+            if remaining > 0:
+                sleep(remaining)
+            retry_at = datetime.now(timezone.utc)
+            retry_state, retry_session, _ = closing_target(retry_at)
+            if retry_at >= cutoff and retry_state == "due" and retry_session == session:
+                for preference in deferred:
+                    attempt(preference, retry_at)
     return int(bool(errors))
 
 

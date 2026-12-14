@@ -1,6 +1,6 @@
 """Synthetic end-to-end close circuit; real SQLite, no provider/SMTP accounts."""
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from threading import Event
 from time import perf_counter, sleep
 from types import SimpleNamespace
@@ -10,6 +10,7 @@ import pandas as pd
 import pytest
 
 from config import StrategyConfig
+from scripts import run_stock_close_digest as stock_mail
 from scripts.run_stock_close_digest import closing_target, deliver_owner
 from src.alerts import normalize_alert_preferences
 from src.analysis_policy import encode_policy_note
@@ -20,7 +21,7 @@ from src.journal import TradingJournal
 from src.market_cache import MarketCacheStore
 from src.radar_cycle import new_cycle, pause_cycle, run_close_batch, save_checkpoint, scheduled_cycle
 from src.radar_inputs import RadarInputReader, published_sessions
-from src.radar_review import RadarReview
+from src.radar_review import RadarOutcome, RadarReview
 from src.saved_close_report import build_saved_close_report
 from src.saved_digest_delivery import send_saved_close_digest
 from src.supabase_journal import JournalStorageError
@@ -254,9 +255,11 @@ def test_method_scores_are_independent_with_pending_and_held_separated():
     rows = [_observation("TECH", technical="Entrada fuerte"),
             _observation("GROWTH", growth="Entrada fuerte"),
             _observation("PENDING", growth="Entrada fuerte", quality=False),
-            _observation("HOLD", technical="Entrada fuerte", held=True)]
+            _observation("HOLD", technical="Entrada fuerte", held=True),
+            _observation("FOLLOWT", technical="Vigilancia"),
+            _observation("FOLLOWG", growth="Entrada candidata")]
     report = build_daily_score_report(pd.DataFrame(rows),
-        tickers=["TECH", "GROWTH", "PENDING", "HOLD", "MISSING"], held_tickers=["HOLD"],
+        tickers=["TECH", "GROWTH", "PENDING", "HOLD", "FOLLOWT", "FOLLOWG", "MISSING"], held_tickers=["HOLD"],
         as_of="2026-12-02", reference_time="2026-12-02T22:42:00Z", include_methods=True)
     technical, growth, thesis = method_sections(report["rows"])
     assert [row["ticker"] for row in technical["featured"]] == ["TECH"]
@@ -265,10 +268,25 @@ def test_method_scores_are_independent_with_pending_and_held_separated():
     assert [row["ticker"] for row in technical["held"]] == ["HOLD"]
     assert "faltan 2" in growth["coverage"]
     assert "No es una señal de entrada" in thesis["coverage"]
-    _, plain, html = render_daily_score_email(report)
-    assert "TECH · 81/100 · 2026-12-02" in plain
-    assert "GROWTH · 82/100 · 2026-12-02" in plain
-    assert "Señales fuertes pendientes de verificar" in html
+    title, plain, html = render_daily_score_email(report)
+    assert "cobertura parcial" in title
+    strong, _, remainder = plain.partition("Seguimiento · no son entradas fuertes")
+    followup, _, remainder = remainder.partition("Datos pendientes de verificar")
+    missing, _, remainder = remainder.partition("Largo plazo · tesis y valoración")
+    thesis, _, portfolio = remainder.partition("Tu cartera · no son entradas nuevas")
+    assert "TECH · 81/100 · 2026-12-02" in strong
+    assert "GROWTH · 82/100 · 2026-12-02" in strong
+    assert all(value not in strong for value in ("FOLLOWT", "FOLLOWG", "PENDING", "HOLD"))
+    assert "FOLLOWT" in followup and "FOLLOWG" in followup and "PENDING" not in followup
+    assert "Por comprobar: PENDING" in missing and "PENDING · 82/100" not in missing
+    assert "No es una señal de entrada" in thesis
+    assert "HOLD" in portfolio
+    labels = ["Entradas fuertes verificadas", "Seguimiento · no son entradas fuertes",
+              "Datos pendientes de verificar", "Largo plazo · tesis y valoración",
+              "Tu cartera · no son entradas nuevas"]
+    html_order = [html.index(label) for label in labels]
+    assert html_order == sorted(html_order)
+    assert "Señales fuertes pendientes de verificar" not in html
 
 
 @pytest.mark.parametrize(("clock", "status"),
@@ -305,12 +323,136 @@ def test_stock_zero_entries_delivered_even_if_arena_policy_unreadable(tmp_path, 
         return SimpleNamespace(status="smtp_accepted")
     assert deliver_owner(journal, None, now=clock, sender=sender) == (
         "accepted_unconfirmed" if confirm_fails else "smtp_accepted")
-    assert "0 entradas fuertes verificadas entre 1 valores evaluados" in captured[0][2]
+    assert "0 entradas fuertes verificadas entre 1 valor evaluado" in captured[0][2]
     assert "2026-12-02" in captured[0][1]
     assert deliver_owner(TradingJournal(path, owner="qa"), None, now=clock, sender=sender) == (
         "unconfirmed_not_retried" if confirm_fails else "accepted_previously")
     assert len(captured) == 1
     assert journal.get_latest_daily_score_report(for_arena=True) is None
+
+
+@pytest.mark.parametrize("with_observations", [True, False])
+def test_friday_pending_review_recovers_within_same_run_without_duplicate(
+        tmp_path, monkeypatch, capsys, with_observations):
+    session = "2026-12-11"
+    clock = datetime.fromisoformat("2026-12-11T23:58:33+00:00")
+    owner = "qa"
+    journal = TradingJournal(tmp_path / "friday-mail.sqlite", owner=owner)
+    preference = normalize_alert_preferences(owner=owner, email="qa@example.invalid", enabled=True)
+    journal.save_alert_preferences(preference)
+    tickers = [f"QA{i:03}" for i in range(178)]
+    for ticker in tickers:
+        journal.add_favorite(ticker, recorded_by=owner)
+    outcomes = {
+        ticker: RadarOutcome("complete", "complete", session, price_verified=True)
+        for ticker in tickers[:106]
+    }
+    outcomes.update({
+        ticker: RadarOutcome("partial", "partial", session, price_verified=True)
+        for ticker in tickers[106:110]
+    })
+    outcomes.update({ticker: RadarOutcome("no_data") for ticker in tickers[110:128]})
+    for ticker in (tickers[:110] if with_observations else ()):
+        observation = _observation(ticker, day=session)
+        journal.add_analysis_snapshot(
+            **{name: value for name, value in observation.items() if name != "created_at"},
+            opportunity_score=None, company_score=None, valuation_score=None,
+            relative_score=None, risk_score=None, opportunity_label="", position_label="",
+        )
+    with journal._connect() as connection:
+        connection.execute("UPDATE analysis_snapshots SET created_at=?", (session + "T21:40:00Z",))
+    review = RadarReview.start(
+        tickers, "a" * 64, datetime.fromisoformat(session + "T22:22:43+00:00"),
+        sessions=dict.fromkeys(tickers, session), outcomes=outcomes,
+    )
+    save_checkpoint(journal, review)
+    assert len(review.pending) == 50 and review.lease_until is None
+
+    mail, waits = [], []
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock.astimezone(tz) if tz else clock.replace(tzinfo=None)
+
+    def sender(*args):
+        mail.append(args)
+        return SimpleNamespace(status="smtp_accepted")
+
+    def wait(seconds):
+        nonlocal clock
+        assert not mail
+        waits.append(seconds)
+        clock += timedelta(seconds=seconds)
+
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("GITHUB_REPOSITORY_OWNER", owner)
+    summary = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    monkeypatch.setattr(stock_mail, "datetime", Clock)
+    monkeypatch.setattr(stock_mail, "sleep", wait, raising=False)
+    monkeypatch.setattr(stock_mail, "load_supabase_config", lambda: True)
+    group = SimpleNamespace(list_enabled_alert_preferences=lambda: [preference])
+    monkeypatch.setattr(stock_mail, "create_journal", lambda scope: journal if scope == owner else group)
+    monkeypatch.setattr(stock_mail, "send_saved_close_digest",
+        lambda value, **kwargs: send_saved_close_digest(value, **{**kwargs, "sender": sender}))
+
+    assert stock_mail.main() == 0
+    assert waits == [87]
+    if with_observations:
+        assert len(mail) == 1
+        assert session in mail[0][1] and "cobertura parcial" in mail[0][1]
+        assert "faltan 68" in mail[0][2]
+        assert stock_mail.main() == 0
+        assert len(mail) == 1
+    else:
+        assert not mail
+        key = stock_mail._daily_digest_delivery_key(owner, preference.email, session)
+        assert journal.get_daily_digest_status(key) is None
+    output = capsys.readouterr().out
+    assert "estado=pending_review" in output
+    assert "no se ha intentado el envío" in summary.read_text()
+    if with_observations:
+        assert "estado=smtp_accepted" in output and "estado=accepted_previously" in output
+    else:
+        assert "estado=pending_data" in output and "estado=smtp_accepted" not in output
+
+
+@pytest.mark.parametrize(("start", "should_retry"), [
+    ("2026-12-11T23:40:00+00:00", False),
+    ("2026-12-11T23:58:33+00:00", True),
+])
+def test_only_pending_recipients_are_retried_with_a_short_budget(monkeypatch, start, should_retry):
+    clock = datetime.fromisoformat(start)
+    calls = []
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock.astimezone(tz) if tz else clock.replace(tzinfo=None)
+
+    def wait(seconds):
+        nonlocal clock
+        assert should_retry and 0 < seconds <= stock_mail.MAX_CUTOFF_WAIT_SECONDS
+        clock += timedelta(seconds=seconds)
+
+    def deliver(journal, group, *, now):
+        calls.append(journal.owner)
+        if journal.owner == "first" or calls.count(journal.owner) == 2:
+            return "smtp_accepted"
+        return "pending_review"
+
+    scoped = {name: SimpleNamespace(owner=name) for name in ("first", "second")}
+    group = SimpleNamespace(list_enabled_alert_preferences=lambda: list(scoped.values()))
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("GITHUB_REPOSITORY_OWNER", "qa")
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    monkeypatch.setattr(stock_mail, "datetime", Clock)
+    monkeypatch.setattr(stock_mail, "sleep", wait)
+    monkeypatch.setattr(stock_mail, "load_supabase_config", lambda: True)
+    monkeypatch.setattr(stock_mail, "create_journal", lambda owner: scoped.get(owner, group))
+    monkeypatch.setattr(stock_mail, "deliver_owner", deliver)
+    assert stock_mail.main() == 0
+    assert calls == ["first", "second"] + (["second"] if should_retry else [])
 
 
 def test_same_synthetic_provider_wait_before_and_after_first_durable_block():

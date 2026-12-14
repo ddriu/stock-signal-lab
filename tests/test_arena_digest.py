@@ -141,6 +141,35 @@ def test_ready_mail_is_sent_once_then_confirmed_without_changing_sender_contract
     assert "aceptado por Gmail" in capsys.readouterr().out
 
 
+def test_plan_email_uses_structured_orders_in_short_mobile_blocks(mail_case):
+    hold = mail_case.digest["standings"][0]
+    mail_case.digest["standings"] = [
+        {**hold, "name": "Atlas <demo>", "plan": {
+            "reason": "Also imagined EXEL and GD, not in the structured orders.",
+            "orders": [
+                {"ticker": "QA1", "usd": 25, "action": "buy", "reason": "<idea>\nvalidada"},
+                {"ticker": "QA2", "usd": 12.5, "action": "buy"},
+                {"ticker": "QA3", "action": "sell"},
+            ]}},
+        {**hold, "name": "Nova"},
+        {**hold, "name": "Orión"},
+        {**hold, "name": "Vega"},
+    ]
+    subject, plain, html = arena_mail.render_digest(mail_case.digest)
+    assert "plan del 13/11/2026" in subject
+    assert "15:30 (Madrid)" in plain
+    assert "Compra: QA1 (25,00 USD) · QA2 (12,50 USD)" in plain
+    assert "Vende: QA3 (posición completa en cada valor)" in plain
+    assert "Motivo · QA1: <idea> validada" in plain
+    assert plain.count("Mantiene: Cartera sin órdenes nuevas.") == 3
+    assert all(name in plain for name in ("Atlas", "Nova", "Orión", "Vega"))
+    assert all(name not in plain and name not in html for name in ("EXEL", "SYNTH", "1004"))
+    assert "<pre>" not in html and "name='viewport'" in html
+    assert "&lt;demo&gt;" in html and "&lt;idea&gt;" in html and "<idea>" not in html
+    assert "Órdenes previstas, no ejecutadas" in plain
+    assert "/#decisiones" in html
+
+
 def test_already_accepted_session_does_not_send_or_confirm_again(mail_case):
     mail_case.prepare = response({"status": "accepted"})
     arena_mail.send_arena_digest(expected_session=REPORT_DAY)
@@ -573,7 +602,7 @@ def test_arena_wakes_after_a_trusted_scheduled_stock_run_even_if_it_failed():
     assert "github.event.workflow_run.head_repository.full_name == github.repository" in job_guard
     assert "conclusion" not in job_guard
     assert "download-artifact" not in arena and "head_sha" not in arena
-    assert "if: github.ref == 'refs/heads/main'" in stock
+    assert "github.ref == 'refs/heads/main'" in stock
 
 
 def test_unverified_report_never_reads_mail_credentials_or_calls_arena(mail_case):

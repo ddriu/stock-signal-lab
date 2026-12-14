@@ -28,11 +28,15 @@ def test_after_open_recovery_sends_labeled_status_without_prepare(mail_case, mon
     assert payload["session"] == "2026-11-12"
     assert payload["next_session"] == "2026-11-13"
     assert mail_case.posts[-1][1]["json"]["delivery_kind"] == "summary"
-    subject, plain, _ = mail_case.messages[0][0][1:]
+    subject, plain, html = mail_case.messages[0][0][1:]
     assert "estado y cierre" in subject
     assert "No hay decisiones nuevas" in plain
     assert "Mantener la cartera" not in plain
     assert "Decisiones para la próxima sesión" not in plain
+    assert all(label not in plain and label not in html for label in ("Compra:", "Vende:", "Mantiene:", "SYNTH", "<pre>"))
+    assert "Última ronda liquidada: 2026-11-12" in plain
+    assert "Mercado acumulado: +4,00 USD" in plain
+    assert f"href='{cli.ARENA}/'>Ver clasificación y rondas guardadas en Arena" in html
 
 
 def test_explicit_report_id_does_not_read_latest(mail_case):
