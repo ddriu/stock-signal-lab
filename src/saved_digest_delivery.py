@@ -69,8 +69,7 @@ def send_saved_close_digest(journal, *, report_id: str, expected_session: str,
     subject, plain, html = render_daily_score_email(report,
         app_url=f"https://stock-signal-lab-ddriu.streamlit.app/?digest={identifier}")
     notice = ((f"Entrega retrasada del cierre {session}. Se recupera el informe guardado; "
-               "no es una señal de entrada actual ni confirma cotizaciones de hoy. "
-               "No se han vuelto a consultar proveedores ni se ejecutan operaciones.") if delayed else
+               "no es una señal de entrada actual.") if delayed else
               f"Resumen del cierre {session}. Cada mercado conserva su fecha de cierre; no son cotizaciones en vivo.")
     if preference.include_group and group_journal is not None:
         from src.digest_methods import methods_email
@@ -86,21 +85,23 @@ def send_saved_close_digest(journal, *, report_id: str, expected_session: str,
             group_lines, group_blocks = (["Datos del grupo pendientes; se conserva el informe personal."],
                                          ["<p>Datos del grupo pendientes; se conserva el informe personal.</p>"])
         plain += "\n\n" + group_title + "\n" + "\n".join(group_lines)
-        group_html = f"<h2 style='font-size:17px'>{escape(group_title)}</h2>" + "".join(group_blocks)
+        group_html = ("<div style='max-width:560px;margin:0 auto;padding:16px;border-top:1px solid #d5e0e9'>"
+                      f"<h2 style='font-size:17px'>{escape(group_title)}</h2>"
+                      + "".join(group_blocks) + "</div>")
         html = html.replace("</body>", group_html + "</body>", 1)
     elif preference.include_group:
         # The saved archive is owner-personal. Preserve the preference and be
         # explicit about this recovery's scope instead of reading other users.
-        notice += (" Alcance de esta recuperación: tus favoritas y cartera personales. "
-                   "La comparación de grupo solicitada no se ha regenerado; "
-                   "este correo no confirma su actualización. Tu configuración de grupo no cambia.")
+        notice += (" Solo incluye tus favoritas y cartera personales: "
+                   "la comparación de grupo solicitada no se ha regenerado.")
     if delayed:
         subject += " · entrega retrasada"
     plain = notice + "\n\n" + plain
     # Put the notice at the top even for clients that collapse the subject.
     marker = html.lower().find("<body")
     body_end = html.find(">", marker) if marker >= 0 else -1
-    notice_html = f'<p style="font-size:14px;line-height:1.5"><strong>{escape(notice)}</strong></p>'
+    notice_html = ('<p style="max-width:560px;margin:12px auto 0;padding:0 16px;'
+                   f'font-size:14px;line-height:1.5"><strong>{escape(notice)}</strong></p>')
     html = (html[:body_end + 1] + notice_html + html[body_end + 1:]
             if body_end >= 0 else notice_html + html)
     transport = sender

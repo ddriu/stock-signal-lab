@@ -6,13 +6,17 @@ from html import escape
 from math import isfinite
 import re
 
-from src.signal_engine import LABEL_STRONG
+from src.signal_engine import LABEL_BUY, LABEL_STRONG, LABEL_WATCH
 
 METHODS = (
     ("technical", "Técnico · días o semanas"),
     ("growth", "Crecimiento + momentum"),
     ("thesis", "Largo plazo · tesis y valoración"),
 )
+FOLLOWUP_READINGS = {
+    "technical": frozenset({LABEL_BUY, LABEL_WATCH}),
+    "growth": frozenset({"Entrada candidata", "Vigilancia activa"}),
+}
 
 
 def _note(value):
@@ -22,6 +26,10 @@ def _note(value):
 def _line(value, limit=132):
     text = " ".join(str(value or "").split())
     return text if len(text) <= limit else text[:limit - 1].rsplit(" ", 1)[0] + "…"
+
+
+def _quantity(number, singular, plural):
+    return f"{number} {singular if number == 1 else plural}"
 
 
 def method_readings(policy, observed, *, session, price_bound, quality):
@@ -82,20 +90,29 @@ def method_sections(rows):
             return (-(item.get("score") or 0), item.get("ticker") or "")
 
         verified = [item for item in candidates if item.get("verified")]
-        missing = len(candidates) - len(verified)
-        pending = sorted([item for item in candidates if item.get("strong") and not item.get("verified")], key=rank)
+        unverified = [item for item in candidates if not item.get("verified")]
+        missing = len(unverified)
+        pending = sorted([item for item in unverified if item.get("strong")], key=rank)
         strong = sorted([item for item in verified if item.get("strong")], key=rank)
+        followup = sorted([
+            item for item in verified if not item.get("strong")
+            and item.get("reading") in FOLLOWUP_READINGS.get(key, ())
+        ], key=rank)
+        gap = f"; {'falta' if missing == 1 else 'faltan'} {missing}" if missing else ""
         if key == "thesis":
             featured = sorted(verified, key=lambda item: item["ticker"] or "")
-            coverage = f"{len(verified)} lecturas de tesis verificadas; faltan {missing}. No es una señal de entrada."
+            count = _quantity(len(verified), "lectura de tesis verificada", "lecturas de tesis verificadas")
+            coverage = f"{count}{gap}. No es una señal de entrada."
         else:
             featured = strong
-            coverage = (f"{len(strong)} entradas fuertes verificadas entre {len(verified)} valores evaluados; "
-                        f"faltan {missing}.")
+            count = _quantity(len(strong), "entrada fuerte verificada", "entradas fuertes verificadas")
+            checked = _quantity(len(verified), "valor evaluado", "valores evaluados")
+            coverage = f"{count} entre {checked}{gap}."
         held = sorted([item for item in positions if item.get("strong") or
                        (key == "thesis" and item.get("verified"))], key=rank)
         sections.append({"key": key, "title": title, "coverage": coverage,
-            "featured": featured, "pending": pending, "held": held})
+            "featured": featured, "followup": followup, "pending": pending,
+            "missing": missing, "held": held})
     return sections
 
 
@@ -106,36 +123,75 @@ def method_display_score(item):
     return f"{score:g}/100" if score is not None else "N/D"
 
 
+def methods_coverage_partial(rows):
+    """Evaluate the archived evidence, without changing method results."""
+    return any(((row.get("methods") or {}).get(key) or {}).get("verified") is not True
+               for row in rows for key, _title in METHODS)
+
+
 def methods_email(rows):
-    """Two narrow mobile columns, three excerpts per method, full list in app."""
+    """Put verified entries first; incomplete data and holdings are not entries."""
     blocks, lines = [], []
-    for section in method_sections(rows):
-        title, coverage = section["title"], section["coverage"]
-        lines.extend([title, coverage])
-        blocks.extend([f"<h2 style='font-size:17px'>{escape(title)}</h2>",
-                       f"<p style='font-size:14px'>{escape(coverage)}</p>"])
-        cells = []
-        for item in section["featured"][:3]:
-            ticker, session, reason = str(item["ticker"]), str(item["session"]), item["reason"]
+    sections = method_sections(rows)
+    entries = [section for section in sections if section["key"] != "thesis"]
+    thesis = next(section for section in sections if section["key"] == "thesis")
+
+    def heading(value, level=2):
+        if lines:
+            lines.append("")
+        lines.append(value)
+        blocks.append(f"<h{level} style='font-size:{18 if level == 2 else 15}px'>"
+                      f"{escape(value)}</h{level}>")
+
+    def paragraph(value):
+        lines.append(value)
+        blocks.append(f"<p>{escape(value)}</p>")
+
+    def readings(items, *, limit, show_reading=False, long_term=False):
+        items_html = []
+        for item in items[:limit]:
             score = method_display_score(item)
-            if section["key"] == "thesis":
-                score = f"Calidad / valoración / riesgo: {score}"
-            lines.append(f"{ticker} · {score} · {session} — {reason}")
-            cells.append(f"<tr><td style='padding:5px 8px;vertical-align:top'><strong>{escape(ticker)}</strong>"
-                         f"<br>{escape(score)}<br><small>{escape(session)}</small></td>"
-                         f"<td style='padding:5px 8px'>{escape(reason)}</td></tr>")
-        if cells:
-            blocks.append("<table style='width:100%;font-size:13px;border-collapse:collapse'><tbody>"
-                          + "".join(cells) + "</tbody></table>")
-        for key, label in (("pending", "Señales fuertes pendientes de verificar"),
-                           ("held", "En cartera · revisar, no es una entrada nueva")):
-            items = section[key]
-            if items:
-                sample = ", ".join(f"{item['ticker']} {method_display_score(item)} ({item.get('session') or 'N/D'})"
-                                   + (" · sin verificar" if key == "held" and not item.get("verified") else "")
-                                   for item in items[:2])
-                text = f"{label} ({len(items)}): {sample}."
-                lines.append(text)
-                blocks.append(f"<p style='font-size:13px'>{escape(text)}</p>")
-        lines.append("")
+            if long_term:
+                score = "Calidad / valoración / riesgo: " + score
+            reading = f" · {item['reading']}" if show_reading else ""
+            reason = _line(item.get("reason"))
+            ticker = str(item["ticker"])
+            detail = f" · {score} · {item.get('session') or 'N/D'}{reading}"
+            if reason:
+                detail += f" — {reason}"
+            lines.append(f"- {ticker}{detail}")
+            items_html.append(f"<li style='margin:5px 0'><strong>{escape(ticker)}</strong>"
+                              f"{escape(detail)}</li>")
+        if items_html:
+            blocks.append("<ul style='padding-left:22px'>" + "".join(items_html) + "</ul>")
+        if len(items) > limit:
+            paragraph(_quantity(len(items) - limit, "lectura más", "lecturas más") + " en el informe completo.")
+
+    heading("Entradas fuertes verificadas")
+    for section in entries:
+        heading(section["title"], 3)
+        paragraph(section["coverage"])
+        readings(section["featured"], limit=3)
+
+    heading("Seguimiento · no son entradas fuertes")
+    for section in entries:
+        items = section["followup"]
+        if items:
+            heading(section["title"], 3)
+            readings(items, limit=2, show_reading=True)
+    if not any(section["followup"] for section in entries):
+        paragraph("Sin candidatas de seguimiento verificadas entre los valores evaluados.")
+
+    if any(section["missing"] for section in sections):
+        heading("Datos pendientes de verificar")
+        for section in sections:
+            if section["missing"]:
+                sample = ", ".join(str(item["ticker"]) for item in section["pending"][:2])
+                paragraph(f"{section['title']}: {section['missing']} sin verificar."
+                          + (f" Por comprobar: {sample}." if sample else ""))
+
+    heading(thesis["title"])
+    paragraph(thesis["coverage"])
+    readings(thesis["featured"], limit=2, long_term=True)
+    lines.append("")
     return lines, blocks
