@@ -335,7 +335,7 @@ def test_stock_zero_entries_delivered_even_if_arena_policy_unreadable(tmp_path, 
 def test_friday_pending_review_recovers_within_same_run_without_duplicate(
         tmp_path, monkeypatch, capsys, with_observations):
     session = "2026-12-11"
-    clock = datetime.fromisoformat("2026-12-11T23:58:33+00:00")
+    clock = datetime.fromisoformat("2026-12-12T04:58:33+00:00")
     owner = "qa"
     journal = TradingJournal(tmp_path / "friday-mail.sqlite", owner=owner)
     preference = normalize_alert_preferences(owner=owner, email="qa@example.invalid", enabled=True)
@@ -418,8 +418,9 @@ def test_friday_pending_review_recovers_within_same_run_without_duplicate(
 
 
 @pytest.mark.parametrize(("start", "should_retry"), [
-    ("2026-12-11T23:40:00+00:00", False),
-    ("2026-12-11T23:58:33+00:00", True),
+    ("2026-12-11T23:58:33+00:00", False),
+    ("2026-12-12T04:40:00+00:00", False),
+    ("2026-12-12T04:58:33+00:00", True),
 ])
 def test_only_pending_recipients_are_retried_with_a_short_budget(monkeypatch, start, should_retry):
     clock = datetime.fromisoformat(start)

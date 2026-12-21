@@ -11,7 +11,7 @@ import sys
 from threading import RLock
 
 RUNTIME_COMPAT_VERSION = "arena-universe-runtime-v3"
-RADAR_CLOSE_RUNTIME_VERSION = "radar-pause-runtime-v1"
+RADAR_CLOSE_RUNTIME_VERSION = "radar-evidence-runtime-v2"
 JOURNAL_RESOURCE_VERSION = "radar-close-storage-v1"
 
 # Keep one lock for concurrent app reruns, including when this module itself
@@ -22,9 +22,11 @@ if "_RADAR_RUNTIME_LOCK" not in globals():
 
 ANALYSIS_MODULE_ORDER = (
     "src.instruments", "src.data_sources", "src.data_loader", "src.analysis_data_quality",
-    "src.analysis_policy", "src.growth_candidates", "src.portfolio_rotation", "src.arena_data_quality",
+    "src.analysis_policy", "src.growth_candidates", "src.portfolio_snapshot",
+    "src.portfolio_rotation", "src.arena_data_quality",
     "src.arena_universe_policy", "src.arena_universe", "src.daily_digest", "src.saved_close_report",
     "src.daily_digest_ui", "src.analysis_snapshots", "src.alert_runner",
+    "src.hourly_market_refresh", "src.radar_inputs", "src.radar_analysis", "src.radar_cycle",
 )
 _VERSIONS = {
     "src.instruments": ("COMPANY_NAMES_VERSION", "company-names-v1"),
@@ -53,10 +55,13 @@ _KEYWORD_CONTRACTS = (
     ("src.daily_digest", "build_daily_score_report", "arena_universe_policy"),
     ("src.daily_digest", "build_daily_score_report", "include_methods"),
     ("src.saved_close_report", "archive_saved_close_report", "stock_only"),
+    ("src.saved_close_report", "archive_saved_close_report", "defer_incomplete"),
     ("src.data_loader", "_download_yahoo_chart_prices", "defer_invalid_adjustments"),
     ("src.alert_runner", "run_daily_alerts", "analysis_only"),
 )
 _FUNCTIONS = {
+    "src.portfolio_snapshot": ("read_portfolio_scope",),
+    "src.data_loader": ("fundamental_symbol_matches",),
     "src.instruments": ("resolve_company_name", "is_isin_identifier"),
     "src.arena_data_quality": ("build_arena_quality_manifest", "arena_report_authorized"),
     "src.saved_close_report": ("archive_saved_close_report",),
@@ -212,10 +217,12 @@ def prepare_radar_runtime() -> tuple[str, ...]:
         repair("src.analysis_snapshots", lambda m: not _takes_keyword(
             getattr(m, "persist_analysis_batch_snapshots", None), "existing_snapshots"
         ))
-        repair("src.opportunity_catalog", lambda m: not _takes_keyword(
-            getattr(m, "build_opportunity_catalog", None), "verified_review"
+        repair("src.opportunity_catalog", lambda m: (
+            not _takes_keyword(getattr(m, "build_opportunity_catalog", None), "verified_review")
+            or not callable(getattr(m, "_verified_entry", None))
         ))
         repair("src.opportunity_status", lambda m: (
             getattr(m, "VERIFIED_RADAR_READING", None) != "Revisado y guardado"
+            or not _takes_keyword(getattr(m, "opportunity_coverage", None), "expected_sessions")
         ))
     return tuple(refreshed)

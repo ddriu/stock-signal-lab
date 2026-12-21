@@ -100,13 +100,14 @@ def _usd(value, *, signed=False):
     return amount.replace(".", ",") + " USD"
 
 
-def _arena_plan_actions(plan):
+def _arena_plan_actions(plan, signals):
     buys, sells = [], []
     reason = None
     for order in plan["orders"]:
         ticker = str(order["ticker"])
         if order["action"] == "buy":
-            buys.append(f"{ticker} ({_usd(order['usd'])})")
+            label = signals.get(ticker)
+            buys.append(f"{ticker} ({_usd(order['usd'])})" + (f" · Radar: {label}" if label else ""))
         elif order["action"] == "sell":
             sells.append(ticker)
         else:
@@ -127,14 +128,29 @@ def _arena_plan_actions(plan):
     return actions
 
 
-def render_digest(digest):
+def render_digest(digest, *, report=None):
     if digest.get("mode") == "status":
         return render_status_digest(digest)
     opening = datetime.fromisoformat(digest["open_at"]).astimezone(ZoneInfo("Europe/Madrid"))
     subject = f"Arena DDRIU · plan del {opening:%d/%m/%Y}"
     intro = [f"Plan simulado para la apertura del {opening:%d/%m/%Y a las %H:%M} (Madrid).",
              f"Basado en el cierre guardado del {digest['report_day']}."]
-    groups = [(entry["name"], _arena_plan_actions(entry["plan"])) for entry in digest["standings"]]
+    signals = {}
+    if report and report.get("arena_quality"):
+        manifest = report["arena_quality"]
+        pending = (report.get("arena_universe") or {}).get("pending_count", 0)
+        eligible = set(manifest["eligible_tickers"])
+        required = manifest["required_count"]
+        intro.append(f"Radar: {len(eligible)} de {required + pending} disponibles · "
+                     f"Pendientes: {pending} · Bloqueados por calidad: {required - len(eligible)}.")
+        labels = {"entry_strong": "Entrada fuerte", "entry_candidate": "Candidata",
+                  "wait": "Esperar mejor precio"}
+        signals = {row["ticker"]: labels.get(row["status"], "Sin lectura")
+                   for row in report["rows"] if row["ticker"] in eligible}
+        if any(order["action"] == "buy" and order["ticker"] not in signals
+               for entry in digest["standings"] for order in entry["plan"]["orders"]):
+            raise ArenaDigestError("prepare", "invalid_response")
+    groups = [(entry["name"], _arena_plan_actions(entry["plan"], signals)) for entry in digest["standings"]]
     return _arena_mail_body(subject, intro, groups,
         "Órdenes previstas, no ejecutadas; sujetas al efectivo y a los límites de la liga.",
         "Ver planes, carteras y comisiones en Arena", ARENA + "/#decisiones")
@@ -263,7 +279,17 @@ def send_arena_digest(expected_session=None, *, report_id=None, recovery_summary
         # A long prepare can straddle the opening. Leave the reservation for
         # reconciliation, but never transmit these decisions as today's plan.
         return "omitted_opened_after_prepare"
-    subject, plain, html = render_digest(data["digest"])
+    digest = data["digest"]
+    if not status_only:
+        try:
+            declared_open = datetime.fromisoformat(digest.get("open_at"))
+        except (TypeError, ValueError):
+            raise ArenaDigestError("prepare", "invalid_response") from None
+        if (digest.get("mode") == "status" or digest.get("report_day") != report_day.isoformat()
+                or digest.get("session", payload["session"]) != payload["session"]
+                or declared_open.tzinfo is None or declared_open.timestamp() != opening.timestamp()):
+            raise ArenaDigestError("prepare", "invalid_response")
+    subject, plain, html = render_digest(digest, report=report)
     try:
         receipt = send_email(settings["recipient"], subject, plain, html, config=config)
     except Exception as error:

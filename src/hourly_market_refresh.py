@@ -16,13 +16,12 @@ import math
 import pandas as pd
 
 from src.data_loader import (FUNDAMENTAL_SNAPSHOT_VERSION, download_prices,
-                             download_fundamental_snapshot)
+                             download_fundamental_snapshot, fundamental_symbol_matches)
 from src.data_sources import download_ecb_fx_snapshot, benchmark_for_ticker, sector_benchmark
 from src.hourly_market_schedule import price_refresh_due, completed_daily_prices, _calendar
 from src.instruments import resolve_analysis_ticker
-from src.journal import calculate_open_positions
 from src.market_cache import MarketCacheStore, encode_prices
-from src.portfolio_snapshot import latest_portfolio_snapshot
+from src.portfolio_snapshot import read_portfolio_scope
 from src.price_units import normalize_price_frame_units
 
 
@@ -65,14 +64,9 @@ def _quiet_call(function, *args, **kwargs):
 
 def market_universe(journal, *, limit=200):
     """Held instruments first, then favourites; never enumerate other owners."""
-    symbols = []
-    snapshots = journal.list_portfolio_snapshot_positions()
-    if not snapshots.empty:
-        current, _ = latest_portfolio_snapshot(snapshots)
-        symbols.extend(current.get("analysis_ticker", []))
-    operations = journal.list_operations()
-    if not operations.empty:
-        symbols.extend(calculate_open_positions(operations).get("ticker", []))
+    current, opened = read_portfolio_scope(journal)
+    symbols = list(current.get("analysis_ticker", []))
+    symbols.extend(opened.get("ticker", []))
     favorites = journal.list_favorites()
     symbols.extend(favorites.get("ticker", []))
     result = []
@@ -132,7 +126,8 @@ def refresh_market_cache(journal, *, now=None, bootstrap=False, max_symbols=200,
         attempted_fundamentals += 1
         try:
             info = _quiet_call(fundamental_loader, ticker)
-            if not isinstance(info, dict) or info.get("_fundamental_error"):
+            if (not isinstance(info, dict) or info.get("_fundamental_error")
+                    or not fundamental_symbol_matches(ticker, info)):
                 raise ValueError("Provider fundamentals unavailable")
             info = _json_value(info)
             if store.put("fundamentals", ticker, info,

@@ -3,6 +3,8 @@ name: Radar · revisar cierres automáticamente
 on:
   schedule:
     - cron: "37 * * * *"
+    # Second collection opportunity during the overnight review window (UTC).
+    - cron: "7 0-5,20-23 * * *"
   workflow_dispatch:
 
 permissions:
@@ -14,6 +16,7 @@ concurrency:
 
 jobs:
   review-closes:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:

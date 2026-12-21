@@ -47,7 +47,7 @@ from src.opportunity import (
     evaluate_risk,
     evaluate_valuation,
 )
-from src.portfolio_snapshot import latest_portfolio_snapshot
+from src.portfolio_snapshot import read_portfolio_scope
 from src.portfolio_decisions import build_portfolio_decision_rows
 from src.market_data_quality import quote_freshness
 from src.signal_engine import evaluate_latest_signal
@@ -223,8 +223,7 @@ def _favorite_tickers(journal: object) -> set[str]:
     return set(_favorite_names(journal))
 
 
-def _position_costs(journal: object) -> dict[str, float | None]:
-    positions = journal.open_positions()
+def _position_costs(positions: pd.DataFrame) -> dict[str, float | None]:
     if positions.empty:
         return {}
     weighted_costs: dict[str, tuple[float, float]] = {}
@@ -245,20 +244,15 @@ def _position_costs(journal: object) -> dict[str, float | None]:
     }
 
 
-def _snapshot_positions(journal: object) -> dict[str, str]:
+def _snapshot_positions(journal: object, latest=None) -> dict[str, str]:
     """Devuelve las posiciones de la última fotografía aptas para analizar.
 
     No se infiere un precio de entrada desde importes en euros: sólo se incorpora
     el ticker al seguimiento diario y se conserva el nombre para el correo.
     """
 
-    if not hasattr(journal, "list_portfolio_snapshot_positions"):
-        return {}
-    try:
-        stored = journal.list_portfolio_snapshot_positions()
-        latest, _ = latest_portfolio_snapshot(stored)
-    except (AttributeError, TypeError, ValueError):
-        return {}
+    if latest is None:
+        latest, _ = read_portfolio_scope(journal)
     if latest.empty or "analysis_ticker" not in latest:
         return {}
     positions: dict[str, str] = {}
@@ -275,13 +269,10 @@ def _snapshot_positions(journal: object) -> dict[str, str]:
     return positions
 
 
-def _position_contexts(journal: object, *, errors: list[str] | None = None,
+def _position_contexts(latest: pd.DataFrame, *, errors: list[str] | None = None,
                        owner: str = "") -> dict[str, dict[str, object]]:
     """Lee planes ya guardados; no asigna una nueva estrategia por defecto."""
-    if not hasattr(journal, "list_portfolio_snapshot_positions"):
-        return {}
     try:
-        latest, _ = latest_portfolio_snapshot(journal.list_portfolio_snapshot_positions())
         contexts = position_contexts_from_snapshot(latest.to_dict("records"))
         return {resolve_analysis_ticker(ticker): context for ticker, context in contexts.items()}
     except Exception as exc:
@@ -453,12 +444,15 @@ def run_daily_alerts(
     errors: list[str] = []
     group_names = _favorite_names(group_journal) if group_journal is not None else {}
     group_favorites = set(group_names)
-    group_positions = _position_costs(group_journal) if group_journal is not None else {}
-    group_snapshot_positions = _snapshot_positions(group_journal) if group_journal is not None else {}
-    group_contexts = (
-        _position_contexts(group_journal, errors=errors, owner=GROUP_PORTFOLIO_OWNER)
-        if group_journal is not None else {}
-    )
+    group_positions, group_snapshot_positions, group_contexts = {}, {}, {}
+    if group_journal is not None:
+        try:
+            latest, opened = read_portfolio_scope(group_journal)
+            group_positions = _position_costs(opened)
+            group_snapshot_positions = _snapshot_positions(group_journal, latest)
+            group_contexts = _position_contexts(latest, errors=errors, owner=GROUP_PORTFOLIO_OWNER)
+        except (AttributeError, TypeError, ValueError) as exc:
+            errors.append(f"{GROUP_PORTFOLIO_OWNER}: planes no disponibles ({exc}).")
     user_contexts: dict[str, dict[str, dict[str, object]]] = {}
     for ticker, name in group_snapshot_positions.items():
         group_positions.setdefault(ticker, None)
@@ -485,9 +479,10 @@ def run_daily_alerts(
             # Arena coverage is personal, not the email's optional group scope.
             # Capture it before merging group favorites and keep it owner-bound.
             personal_favorites_by_owner[preference.owner] = set(favorites)
-            positions = _position_costs(user_journal)
-            snapshot_positions = _snapshot_positions(user_journal)
-            contexts = _position_contexts(user_journal, errors=errors, owner=preference.owner)
+            latest, opened = read_portfolio_scope(user_journal)
+            positions = _position_costs(opened)
+            snapshot_positions = _snapshot_positions(user_journal, latest)
+            contexts = _position_contexts(latest, errors=errors, owner=preference.owner)
             for ticker, name in snapshot_positions.items():
                 positions.setdefault(ticker, None)
                 names.setdefault(ticker, name)

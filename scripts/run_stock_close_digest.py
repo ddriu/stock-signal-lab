@@ -1,7 +1,7 @@
 """Independent scheduled delivery from saved, explicitly dated closes."""
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import os
 from time import sleep
 from zoneinfo import ZoneInfo
@@ -13,12 +13,11 @@ from src.alert_runner import _daily_digest_delivery_key
 from src.digest_schedule import daily_digest_session_date
 from src.hourly_market_schedule import DAILY_CLOSE_PUBLICATION_MARGIN
 from src.radar_review import RadarReview
-from src.saved_close_report import archive_saved_close_report, latest_completed_us_session
+from src.saved_close_report import REVIEW_GRACE, archive_saved_close_report, latest_completed_us_session
 from src.saved_digest_delivery import send_saved_close_digest
 from src.storage import GROUP_PORTFOLIO_OWNER, create_journal, load_supabase_config
 
 
-REVIEW_GRACE = timedelta(hours=3)
 MAX_CUTOFF_WAIT_SECONDS = 180
 PENDING_AT_CUTOFF = frozenset({"pending_review", "pending_data"})
 
@@ -58,7 +57,10 @@ def deliver_owner(journal, group, *, now, sender=None):
             and review.mode == "analysis" and review.sessions
             and session in review.sessions.values()):
         return "pending_review"
-    archive = archive_saved_close_report(journal, reference_time=now, include_methods=True, stock_only=True)
+    archive = archive_saved_close_report(journal, reference_time=now, include_methods=True,
+                                         stock_only=True, defer_incomplete=True)
+    if archive.status == "pending_review":
+        return archive.status
     if not archive.report_id:
         return "omitted_empty_universe"
     if archive.session != session:
@@ -78,7 +80,7 @@ def _record(status, session):
     path = os.getenv("GITHUB_STEP_SUMMARY")
     if path:
         detail = {
-            "pending_review": "Pendiente: hay una revisión abierta; no se ha intentado el envío.",
+            "pending_review": "Pendiente: revisión o cobertura incompleta; no se ha intentado el envío.",
             "pending_data": "Pendiente: faltan observaciones verificadas para enviar el resumen.",
             "smtp_accepted": "Aceptado por el servidor de correo; no acredita recepción en bandeja.",
             "accepted_previously": "Aceptado en un intento anterior; no se ha reenviado.",

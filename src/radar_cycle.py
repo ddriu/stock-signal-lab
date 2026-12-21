@@ -17,7 +17,7 @@ from src.entry_data_gate import normalized_quote_currency_verified
 from src.growth_momentum import growth_fundamental_status
 from src.hourly_market_refresh import market_universe
 from src.navigation import merge_analysis_ticker_sources
-from src.portfolio_snapshot import latest_portfolio_snapshot, reconcile_current_portfolio
+from src.portfolio_snapshot import read_portfolio_scope
 from src.price_units import normalize_price_frame_units, PriceUnitError
 from src.radar_analysis import prepare_data, _enrich_current_analysis_policy
 from src.radar_inputs import RadarInputReader, published_sessions
@@ -29,7 +29,7 @@ DEFAULT_HISTORY_DAYS = 365 * 5
 RECOVERY_CODES = frozenset({
     "no_data", "stale_close", "currency_unverified", "provider_timeout", "provider_busy",
     "missing_completed_close", "provider_unavailable", "reference_unavailable", "storage_failed",
-    "fundamentals_incomplete",
+    "fundamentals_incomplete", "instrument_mismatch",
 })
 
 
@@ -96,15 +96,30 @@ def new_cycle(journal, review, universe, *, now, strategy, history_days, auto_ad
 
 def portfolio_context(journal):
     """Use the existing portfolio reconciliation; do not write portfolio data."""
-    snapshot, _ = latest_portfolio_snapshot(journal.list_portfolio_snapshot_positions())
-    opened = journal.open_positions()
-    operations = journal.list_operations()
-    if not snapshot.empty:
-        current = reconcile_current_portfolio(snapshot, operations, opened) if not operations.empty else snapshot
-        assets = current.get("analysis_ticker", [])
-    else:
-        assets = opened.get("ticker", [])
-    return snapshot, merge_analysis_ticker_sources(value for value in assets if isinstance(value, str))
+    current, opened = read_portfolio_scope(journal)
+    assets = current.get("analysis_ticker", []) if not current.empty else opened.get("ticker", [])
+    return current, merge_analysis_ticker_sources(value for value in assets if isinstance(value, str))
+
+
+def _batch_history(journal, tickers, sessions):
+    """Share the duplicate check for each session in the reserved block."""
+    groups = {}
+    for ticker in tickers:
+        groups.setdefault(sessions[ticker], []).append(ticker)
+    history = {}
+    for session, names in groups.items():
+        if len(names) < 2:
+            continue
+        try:
+            seen = journal.list_analysis_snapshots_for_sessions([session], tickers=names)
+        except (JournalStorageError, ValueError):
+            continue
+        # Missing keys trigger the original individual read. A truncated group
+        # is never evidence that a specific snapshot is absent.
+        if not seen.attrs.get("possibly_truncated"):
+            for ticker in names:
+                history[ticker] = seen if seen.empty else seen.loc[seen["ticker"] == ticker]
+    return history
 
 
 def run_close_batch(journal, review, reader, *, strategy, worker=None, now=None,
@@ -148,12 +163,13 @@ def run_close_batch(journal, review, reader, *, strategy, worker=None, now=None,
         if review.mode == "analysis":
             good = {s: f for s, f in observed.prices.items() if s not in outcomes}
             positions, held = portfolio if portfolio is not None else portfolio_context(journal)
+            history = _batch_history(journal, good, review.sessions)
             for ticker, frame in good.items():
                 session = review.sessions[ticker]
                 info = observed.fundamentals.get(ticker, {})
                 stage(ticker, "Calculando el análisis del cierre")
                 outcomes[ticker] = _analyze_and_save(journal, ticker, frame, info, reader.references,
-                    strategy, positions, held, session, observed.diagnostics.get(ticker))
+                    strategy, positions, held, session, observed.diagnostics.get(ticker), history.get(ticker))
         checkpoint = claimed.release({ticker: outcomes[ticker] for ticker in symbols})
         save_checkpoint(journal, checkpoint)
         committed = True
@@ -166,7 +182,8 @@ def run_close_batch(journal, review, reader, *, strategy, worker=None, now=None,
                 pass
 
 
-def _analyze_and_save(journal, ticker, frame, info, references, strategy, positions, held, session, issue):
+def _analyze_and_save(journal, ticker, frame, info, references, strategy, positions, held, session, issue,
+                      seen=None):
     try:
         normalize_price_frame_units(frame, info.get("currency"), require_verified=True)
     except PriceUnitError:
@@ -188,7 +205,8 @@ def _analyze_and_save(journal, ticker, frame, info, references, strategy, positi
         return RadarOutcome("no_data", price_date=session, price_verified=True,
                             diagnostic_code="analysis_unavailable")
     try:
-        seen = journal.list_analysis_snapshots_for_sessions([session], tickers=(ticker,))
+        if seen is None:
+            seen = journal.list_analysis_snapshots_for_sessions([session], tickers=(ticker,))
         if seen.attrs.get("possibly_truncated"):
             raise JournalStorageError("El historial no se pudo verificar completo.")
         persisted = persist_analysis_batch_snapshots(journal, [ticker], prepared, fundamentals,
@@ -231,6 +249,7 @@ def scheduled_cycle(journal, *, now=None, max_batches=32, time_budget=900,
 
     clock = now or (lambda: datetime.now(timezone.utc))
     monotonic = monotonic or wall_clock
+    deadline = monotonic() + time_budget
     instant = clock()
     review = RadarReview.from_checkpoint(journal.get_radar_review_checkpoint())
     tickers = market_universe(journal, limit=1000)
@@ -259,9 +278,8 @@ def scheduled_cycle(journal, *, now=None, max_batches=32, time_budget=900,
             retry_codes = retry_codes - {"fundamentals_incomplete"}
     review = new_cycle(journal, review, tickers, now=instant, strategy=strategy,
         history_days=DEFAULT_HISTORY_DAYS, auto_adjust=True, retry_codes=retry_codes)
-    if not review or not review.pending:
+    if not review or not review.pending or monotonic() >= deadline:
         return review
-    deadline = monotonic() + time_budget
     reader = reader_factory(journal, now=review.started_at, history_days=DEFAULT_HISTORY_DAYS, auto_adjust=True)
     portfolio = portfolio_context(journal)
     for _ in range(max_batches):

@@ -194,6 +194,15 @@ def _strategy(value: object, explicit_id: object, *, held: bool) -> tuple[str, s
     return "custom", label
 
 
+def _comment_thesis(comments: str) -> str:
+    # Keep accounting evidence in prior_comments, not in the investment thesis.
+    accounting = ("rentabilidad % tomada de captura", "coste fifo reconstruido del csv",
+                  "saldo mostrado, variación", "importado desde fotografía de cartera",
+                  "coste implícito estimado", "isin:")
+    return "\n".join(line for line in comments.splitlines()
+                     if not line.strip().casefold().startswith(accounting))
+
+
 def _position(
     row: Mapping[str, object], context: Mapping[str, object], held: bool | None,
 ) -> dict[str, object]:
@@ -211,7 +220,7 @@ def _position(
     )
     thesis = _text(_read(context, "thesis", "Tesis", "Tesis posición")) or _text(
         _read(row, "thesis", "Tesis", "Tesis posición")
-    ) or comments
+    ) or _comment_thesis(comments)
     reason = _text(_read(context, "invalidation_reason", "Motivo tesis")) or _text(
         row.get("Motivo tesis")
     ) or marker_reason

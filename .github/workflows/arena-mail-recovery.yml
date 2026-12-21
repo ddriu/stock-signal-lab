@@ -7,7 +7,7 @@ on:
       timezone: "Europe/Madrid"
     - cron: "47 1 * * 2-6"
       timezone: "Europe/Madrid"
-    - cron: "35 7 * * 1-5"
+    - cron: "35 7 * * 1-6"
       timezone: "Europe/Madrid"
     - cron: "35 10 * * 1-5"
       timezone: "Europe/Madrid"

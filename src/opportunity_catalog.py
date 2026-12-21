@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+import math
 
 import pandas as pd
 
 from src.analysis_policy import decode_policy_note
 from src.data_loader import resolve_analysis_ticker
+from src.digest_methods import method_readings
 
 
 VERIFIED_RADAR_READING = "Revisado y guardado"
@@ -52,6 +54,22 @@ def _latest_snapshots(snapshots: pd.DataFrame) -> dict[str, dict[str, object]]:
         if ticker and ticker not in latest:
             latest[ticker] = row
     return latest
+
+
+def _verified_entry(policy, snapshot, ticker, price_date, identity):
+    """Bind the displayed columns to the exact technical observation."""
+    if (not policy or not identity or policy.get("snapshot_id") != identity
+            or policy.get("ticker") != ticker or policy.get("as_of") != price_date
+            or not isinstance(policy.get("technical_entry"), Mapping)):
+        return False
+    prices = (policy.get("price"), snapshot.get("price"))
+    if not all(isinstance(p, (int, float)) and not isinstance(p, bool)
+               and math.isfinite(p) and p > 0 for p in prices):
+        return False
+    readings = method_readings(policy, snapshot, session=price_date,
+        price_bound=math.isclose(*prices, rel_tol=1e-9, abs_tol=1e-9),
+        quality=policy.get("data_quality") or {})
+    return readings["technical"]["verified"]
 
 
 def _saved_row(ticker: str, snapshot: dict[str, object]) -> dict[str, object]:
@@ -149,9 +167,10 @@ def build_opportunity_catalog(
             if ticker in confirmed or _date_text(snapshot["analyzed_at"]) != price_date:
                 continue
             policy = decode_policy_note(snapshot["note"])
-            if policy and policy.get("snapshot_id") == identity:
+            if _verified_entry(policy, snapshot, ticker, price_date, identity):
                 confirmed[ticker] = {
                     **_saved_row(ticker, snapshot),
+                    "Moneda": policy["currency"],
                     "Comprobación": VERIFIED_RADAR_READING,
                     "Origen": "Revisión guardada del Radar",
                 }

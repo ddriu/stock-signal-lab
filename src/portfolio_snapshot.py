@@ -248,6 +248,40 @@ def refresh_portfolio_snapshot_prices(
     )
 
 
+def read_portfolio_scope(journal) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Return reconciled photo rows OR ledger-only rows, never their union.
+
+    An empty result after a sale is authoritative. Ledger prices and costs from
+    before the photo are not evidence of the cost of a new position.
+    """
+    from src.journal import calculate_open_positions
+    from src.supabase_journal import JournalStorageError
+
+    def read(method):
+        reader = getattr(journal, method, None)
+        frame = reader() if callable(reader) else pd.DataFrame()
+        if (not isinstance(frame, pd.DataFrame) or frame.attrs.get("possibly_truncated")
+                or ("owner" in frame and not frame["owner"].eq(journal.owner).fillna(False).all())):
+            raise JournalStorageError("Cartera incompleta o propietario no verificable.")
+        return frame
+
+    latest, _ = latest_portfolio_snapshot(read("list_portfolio_snapshot_positions"))
+    if latest.empty and callable(getattr(journal, "open_positions", None)):
+        return latest, read("open_positions")
+    operations = read("list_operations")
+    if not latest.empty:
+        # Undated operations cannot supersede a dated photo.
+        if operations.empty or "executed_at" not in operations:
+            return latest, pd.DataFrame()
+        dates = pd.to_datetime(operations["executed_at"], errors="coerce", utc=True)
+        if not dates.ge(pd.to_datetime(latest["snapshot_date"].iloc[0], utc=True).normalize()).any():
+            return latest, pd.DataFrame()
+    opened = calculate_open_positions(operations)
+    if latest.empty:
+        return latest, opened
+    return reconcile_current_portfolio(latest, operations, opened), pd.DataFrame()
+
+
 def reconcile_current_portfolio(
     snapshot: pd.DataFrame,
     operations: pd.DataFrame,

@@ -1,6 +1,6 @@
 import pandas as pd
 
-from src.analysis_policy import build_policy_snapshot, encode_policy_note
+from src.analysis_policy import _snapshot_id, build_policy_snapshot, encode_policy_note
 from src.opportunity_catalog import build_opportunity_catalog
 from src.opportunity_status import opportunity_coverage
 
@@ -87,13 +87,16 @@ def test_broker_alias_and_market_ticker_share_one_radar_row() -> None:
 
 def test_reconnected_radar_only_reuses_exact_saved_observation():
     date = "2026-11-06"
-    policy = build_policy_snapshot({"Ticker": "NVDA", "Fecha": date})
+    policy = build_policy_snapshot({"Ticker": "NVDA", "Fecha": date, "Moneda": "USD", "Cierre": 120})
+    policy.update(technical_entry={"score": 81, "reading": "Entrada fuerte"},
+                  closed_price_validation={"session": date, "contract": "completed-daily-v1"})
+    policy["snapshot_id"] = _snapshot_id(policy)
     other = build_policy_snapshot({"Ticker": "NVDA", "Fecha": date}, held=True)
     snapshots = pd.DataFrame([
         {"ticker": "NVDA", "analyzed_at": date, "entry_score": 78, "entry_label": "Esperar",
          "note": encode_policy_note("Otro análisis", other)},
         {"ticker": "NVDA", "analyzed_at": date, "entry_score": 81, "entry_label": "Entrada fuerte",
-         "note": encode_policy_note("Análisis verificado", policy)},
+         "price": 120, "note": encode_policy_note("Análisis verificado", policy)},
     ])
     rows = build_opportunity_catalog(["NVDA"], snapshots, [],
                                     verified_review={"NVDA": (date, policy["snapshot_id"])})
@@ -106,3 +109,9 @@ def test_reconnected_radar_only_reuses_exact_saved_observation():
                                      verified_review={"NVDA": (date, "a" * 64)})
     assert wrong[0]["Comprobación"] == "Pendiente de actualizar"
     assert opportunity_coverage(wrong, reference_date="2026-11-09")["available"] == 0
+    for key, value in (("price", 125), ("entry_score", 90), ("entry_label", "Esperar")):
+        mismatched = snapshots.copy()
+        mismatched.loc[1, key] = value
+        rows = build_opportunity_catalog(["NVDA"], mismatched, [],
+                                        verified_review={"NVDA": (date, policy["snapshot_id"])})
+        assert rows[0]["Comprobación"] == "Pendiente de actualizar"

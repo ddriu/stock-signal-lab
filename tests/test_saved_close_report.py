@@ -92,6 +92,29 @@ def test_saved_archive_uses_current_owner_policy_and_readmits_recovered_favorite
     pd.testing.assert_frame_equal(journal.favorites, favorites_before)
 
 
+@pytest.mark.parametrize("stock_only", [True, False])
+def test_scheduled_partial_does_not_pin_a_report_before_overnight_recovery(stock_only):
+    from src.arena_universe_policy import build_arena_universe_policy
+
+    early = "2026-11-24T00:56:00Z"
+    journal = Journal(favorites=("SYNTH", "MISSING"))
+    policy = build_arena_universe_policy(journal.owner, "verified_only",
+        approved_at="2026-11-23T12:00:00Z", reference_time=early)
+    journal.get_arena_universe_policy = lambda: policy
+    options = dict(include_methods=True, defer_incomplete=True, stock_only=stock_only)
+    waiting = archive_saved_close_report(journal, reference_time=early, **options)
+    assert waiting.status == "pending_review" and not waiting.report_id and not journal.archived
+    journal.observations = pd.DataFrame([observation(), observation("MISSING", created="2026-11-24T02:44:00Z")])
+    ready = archive_saved_close_report(journal, reference_time="2026-11-24T03:00:00Z", **options)
+    assert ready.report_id and len(journal.archived) == 1
+    assert all(row["snapshot_id"] for row in journal.archived[ready.report_id]["rows"])
+    journal.observations = pd.DataFrame([observation()])
+    partial = archive_saved_close_report(journal, reference_time="2026-11-24T05:00:00Z", **options)
+    assert partial.report_id and partial.report_id != ready.report_id
+    if not stock_only:
+        assert partial.authorized and partial.eligible_count == 1
+
+
 def test_saved_archive_never_converts_failed_policy_read_into_a_strict_report():
     journal = Journal()
     def fail():
