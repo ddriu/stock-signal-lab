@@ -15,7 +15,7 @@ from src.daily_digest import (
 from src.analysis_data_quality import METRIC_NAMES
 from src.digest_methods import method_display_score, method_sections
 from src.instruments import resolve_analysis_ticker, resolve_company_name
-from src.portfolio_snapshot import latest_portfolio_snapshot
+from src.portfolio_snapshot import read_portfolio_scope
 
 
 def _catalog(journal: object) -> tuple[set[str], set[str], dict[str, str]]:
@@ -27,7 +27,7 @@ def _catalog(journal: object) -> tuple[set[str], set[str], dict[str, str]]:
             ticker = resolve_analysis_ticker(raw)
             tickers.add(ticker)
             names[ticker] = resolve_company_name(ticker, row)
-    positions = journal.open_positions() if callable(getattr(journal, "open_positions", None)) else pd.DataFrame()
+    latest, positions = read_portfolio_scope(journal)
     for row in positions.to_dict("records"):
         raw = str(row.get("ticker") or "").strip()
         if not raw or "quantity" in row and (pd.isna(row["quantity"]) or float(row["quantity"]) <= 0):
@@ -35,9 +35,7 @@ def _catalog(journal: object) -> tuple[set[str], set[str], dict[str, str]]:
         ticker = resolve_analysis_ticker(raw)
         held.add(ticker)
         names[ticker] = resolve_company_name(ticker, row, names.get(ticker))
-    read = getattr(journal, "list_portfolio_snapshot_positions", None)
-    if callable(read):
-        latest, _ = latest_portfolio_snapshot(read())
+    if not latest.empty:
         for row in latest.to_dict("records"):
             raw = str(row.get("analysis_ticker") or "").strip()
             if raw:

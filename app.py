@@ -35,7 +35,7 @@ from src.portfolio_view_context import reconcile_home_views
 import src.runtime_compat as _analysis_runtime_module
 
 if (getattr(_analysis_runtime_module, "RUNTIME_COMPAT_VERSION", "") != "arena-universe-runtime-v3"
-        or getattr(_analysis_runtime_module, "RADAR_CLOSE_RUNTIME_VERSION", "") != "radar-pause-runtime-v1"):
+        or getattr(_analysis_runtime_module, "RADAR_CLOSE_RUNTIME_VERSION", "") != "radar-evidence-runtime-v2"):
     _analysis_runtime_module = importlib.reload(_analysis_runtime_module)
 prepare_analysis_runtime = _analysis_runtime_module.prepare_analysis_runtime
 
@@ -242,7 +242,7 @@ from src.navigation import (
     next_daily_refresh_batch,
     sanitize_favorite_selection,
 )
-from src.opportunity_catalog import build_opportunity_catalog
+from src.opportunity_catalog import VERIFIED_RADAR_READING, build_opportunity_catalog
 from src.opportunity_status import measured_count_label, opportunity_coverage
 import src.paper_simulation as _paper_simulation_module
 
@@ -7178,7 +7178,8 @@ def _archive_completed_radar_report(journal, review: RadarReview) -> None:
         return
     st.session_state.pop("_radar_review_report_result", None)
     try:
-        result = archive_saved_close_report(journal, reference_time=datetime.now(timezone.utc))
+        result = archive_saved_close_report(journal, reference_time=datetime.now(timezone.utc),
+                                            include_methods=True, defer_incomplete=True)
         st.session_state["_radar_review_report_result"] = {
             "owner": journal.owner, "run_id": review.run_id,
             "status": result.status, "session": result.session,
@@ -7214,6 +7215,9 @@ def _render_radar_report_status(journal, review: RadarReview | None, *, compatib
                        "incidencias de datos; Arena no queda habilitada.")
         st.caption("Archivar este informe no envía correos, no levanta la pausa de Arena ni ejecuta operaciones.")
         st.link_button("Ver informe del cierre", f"?digest={result['report_id']}")
+    elif result and result.get("status") == "pending_review":
+        st.info("Análisis guardados. Arena espera a que se complete la cobertura del cierre; "
+                "el proceso automático volverá a comprobarla.")
     elif result and result.get("status") == "empty":
         st.caption("No hay favoritas ni posiciones guardadas para preparar un informe del cierre.")
     else:
@@ -7751,6 +7755,7 @@ def render_opportunity_cards(
         raw_ticker = str(row.get("Ticker") or "N/D")
         ticker = html.escape(raw_ticker)
         label = str(row.get("Lectura conjunta") or row.get("Estado") or "Sin lectura")
+        entry = html.escape(str(row.get("Lectura entrada") or "Sin lectura"))
         position_label = str(row.get("Si ya la tienes") or "Sin posición")
         tone = signal_tone(label)
         close = _numeric_score(row.get("Cierre"))
@@ -7768,8 +7773,9 @@ def render_opportunity_cards(
                     f"""
                     <div class="ssl-card-top">
                         <span class="ssl-ticker">{ticker}</span>
-                        <span class="ssl-badge ssl-{tone}">{html.escape(label)}</span>
+                        <span class="ssl-badge ssl-{tone}">Global: {html.escape(label)}</span>
                     </div>
+                    <div class="ssl-card-footer"><strong>Técnico: {entry}</strong></div>
                     <div class="ssl-score-row">
                         <div class="ssl-score"><span>Atractivo global</span><strong>{_score_text(row.get("Oportunidad"))}/100</strong></div>
                         <div class="ssl-score"><span>Calidad</span><strong>{_score_text(row.get("Calidad empresa"))}</strong></div>
@@ -11385,10 +11391,7 @@ def render_opportunities_page(
         st.warning(f"No se pudo leer el último análisis guardado: {exc}")
     verified_review = radar_review.saved_readings if radar_review else {}
     if radar_review:
-        pending_or_failed = set(radar_review.tickers).difference(
-            ticker for ticker, result in radar_review.outcomes.items()
-            if result.status in {"complete", "partial"}
-        )
+        pending_or_failed = set(radar_review.tickers).difference(verified_review)
         summary = [row for row in summary if row.get("Ticker") not in pending_or_failed]
     catalog_summary = build_opportunity_catalog(
         favorite_tickers, saved_snapshots, summary, verified_review=verified_review,
@@ -11400,7 +11403,8 @@ def render_opportunities_page(
         )
         return
 
-    coverage = opportunity_coverage(catalog_summary)
+    expected = published_sessions([row["Ticker"] for row in catalog_summary], datetime.now(timezone.utc))
+    coverage = opportunity_coverage(catalog_summary, expected_sessions=expected)
     # Recalculation time is not the price date. Keep old values for reference
     # without labelling a stale/error result as an updated present-day reading.
     catalog_summary = [
@@ -11416,7 +11420,7 @@ def render_opportunities_page(
                 else "Lectura no disponible"
             ),
         }
-        if row.get("Comprobación") == "Actualizado en esta sesión"
+        if row.get("Comprobación") in {"Actualizado en esta sesión", VERIFIED_RADAR_READING}
         and row.get("Ticker") not in coverage["tickers"]
         else row
         for row in catalog_summary
@@ -11461,17 +11465,18 @@ def render_opportunities_page(
     )
 
     held_tickers = set(_portfolio_tracking_tickers(journal))
+    exit_tickers = {
+        row["Ticker"] for row in catalog_summary
+        if row.get("Ticker") in held_tickers and row.get("Ticker") in coverage["tickers"]
+        and row.get("Si ya la tienes") in {"Reducir", "Vender"}
+    }
     radar_views = ["Todas", "Entradas fuertes", "Candidatas", "Mi cartera", "Reducir / vender"]
     view_counts = {
         "Todas": len(catalog_summary),
         "Entradas fuertes": strong_count,
         "Candidatas": candidate_count,
         "Mi cartera": sum(row.get("Ticker") in held_tickers for row in catalog_summary),
-        "Reducir / vender": sum(
-            row.get("Ticker") in held_tickers
-            and row.get("Si ya la tienes") in {"Reducir", "Vender"}
-            for row in catalog_summary
-        ),
+        "Reducir / vender": len(exit_tickers),
     }
     radar_view = st.segmented_control(
         "Qué quieres revisar",
@@ -11503,16 +11508,11 @@ def render_opportunities_page(
             row for row in catalog_summary if row.get("Ticker") in held_tickers
         ]
     elif radar_view == "Reducir / vender":
-        visible_catalog = [
-            row
-            for row in catalog_summary
-            if row.get("Ticker") in held_tickers
-            and row.get("Si ya la tienes") in {"Reducir", "Vender"}
-        ]
+        visible_catalog = [row for row in catalog_summary if row.get("Ticker") in exit_tickers]
     else:
         visible_catalog = catalog_summary
     st.caption(
-        f"Vista «{radar_view}»: {len(visible_catalog)} empresas. Las notas antiguas "
+        f"Vista «{radar_view}»: {len(visible_catalog)} {'empresa' if len(visible_catalog) == 1 else 'empresas'}. Las notas antiguas "
         "siguen marcadas como pendientes hasta volver a actualizarlas."
     )
     scored_summary = [
@@ -11526,13 +11526,15 @@ def render_opportunities_page(
         st.info("Estas empresas todavía no tienen una nota utilizable.")
     else:
         st.info("Ahora mismo no hay empresas dentro de este filtro.")
-    alerts = [
-        row
+    global_candidates = sum(
+        row.get("Ticker") in coverage["tickers"] and row.get("Ticker") not in held_tickers
+        and row.get("Lectura conjunta") in {"Oportunidad destacada", "Candidata"}
         for row in catalog_summary
-        if row.get("Lectura conjunta") in {"Oportunidad destacada", "Candidata"}
-        or row.get("Si ya la tienes") in {"Reducir", "Vender"}
-    ]
-    st.caption(f"{len(alerts)} alertas prioritarias con las reglas configuradas.")
+    )
+    if updated_count:
+        st.caption(f"Total del radar · Lecturas recientes: {updated_count} · "
+                   f"Candidatas por valoración global fuera de cartera: {global_candidates} · "
+                   f"Posiciones para revisar por reducción o venta: {len(exit_tickers)} · Pendientes: {pending_count}.")
     if not visible_catalog:
         return
 
@@ -11556,6 +11558,7 @@ def render_opportunities_page(
         "Oportunidad",
         "Calidad empresa",
         "Momento entrada",
+        "Lectura entrada",
         "Lectura conjunta",
         "Si ya la tienes",
         "Comprobación",
@@ -11569,6 +11572,7 @@ def render_opportunities_page(
             "Oportunidad": "Atractivo global",
             "Calidad empresa": "Calidad negocio",
             "Momento entrada": "Momento técnico",
+            "Lectura entrada": "Señal técnica",
         }
     )
     render_ticker_dataframe(

@@ -70,22 +70,23 @@ from app import render_opportunities_page
 from config import StrategyConfig, BacktestConfig
 
 scenario = {scenario!r}
-recent = (pd.Timestamp.now(tz="Europe/Madrid") - pd.offsets.BDay(1)).date()
+from src.radar_inputs import published_sessions
+recent = published_sessions(["NEW"], pd.Timestamp.now(tz="UTC"))["NEW"]
 class Journal:
     def list_analysis_snapshots(self):
         return pd.DataFrame([dict(ticker="OLD", analyzed_at="2026-07-01", price=50,
             opportunity_score=85, company_score=80, entry_score=90,
             opportunity_label="Candidata", entry_label="Entrada fuerte",
-            position_label="Mantener")])
+            position_label="Vender")])
     def open_positions(self):
-        return pd.DataFrame()
+        return pd.DataFrame([dict(ticker="OLD", quantity=1)])
 summary = []
 favorites = ["OLD", "NEW"]
 if scenario in {{"partial", "complete", "stale", "error"}}:
     summary = [{{"Ticker": "NEW", "Oportunidad": 85, "Momento entrada": 85,
         "Calidad empresa": 80, "Lectura entrada": "Entrada fuerte",
         "Lectura conjunta": "Candidata", "Si ya la tienes": "Mantener",
-        "Fecha": recent}}]
+        "Fecha": recent, "Cierre": 100.0, "Moneda": "USD"}}]
 if scenario == "complete":
     favorites = ["NEW"]
     summary[0]["Lectura entrada"] = "Vigilancia"
@@ -128,6 +129,17 @@ def test_radar_partial_ui_states_coverage_price_date_and_lower_bound():
     assert metrics["Pendientes de revisar"] == "1"
     assert any("Revisión parcial: 1/2" in warning.value for warning in page.warning)
     assert any("Fechas de precio utilizadas" in caption.value for caption in page.caption)
+    assert any("Reducir / vender · 0" in option for option in page.segmented_control[0].options)
+    assert any("Posiciones para revisar por reducción o venta: 0" in caption.value for caption in page.caption)
+    assert "Señal técnica" in page.dataframe[0].value
+
+
+def test_current_label_cannot_override_missing_price_currency_or_exact_close():
+    current = row(**{"Cierre": 110, "Moneda": "USD"})
+    sessions = {current["Ticker"]: current["Fecha"]}
+    assert opportunity_coverage([current], reference_date=DAY, expected_sessions=sessions)["available"] == 1
+    for bad in [{"Cierre": None}, {"Cierre": float("inf")}, {"Moneda": "XXX"}, {"Fecha": "2026-11-02"}]:
+        assert not opportunity_coverage([{**current, **bad}], reference_date=DAY, expected_sessions=sessions)["available"]
 
 
 def test_radar_complete_ui_can_display_true_zero():

@@ -170,6 +170,20 @@ def test_plan_email_uses_structured_orders_in_short_mobile_blocks(mail_case):
     assert "/#decisiones" in html
 
 
+def test_plan_distinguishes_model_orders_from_verified_stock_signals(mail_case):
+    digest = mail_case.digest
+    digest["standings"][0]["plan"]["orders"] = [{"ticker": "AAA", "usd": 20, "action": "buy"}]
+    report = {"arena_quality": {"eligible_tickers": ["AAA"], "required_count": 2},
+              "arena_universe": {"pending_count": 3}, "rows": [{"ticker": "AAA", "status": "wait"}]}
+    _, plain, html = arena_mail.render_digest(digest, report=report)
+    for version in (plain, html):
+        assert "1 de 5 disponibles · Pendientes: 3 · Bloqueados por calidad: 1" in version
+        assert "AAA (20,00 USD) · Radar: Esperar mejor precio" in version
+    digest["standings"][0]["plan"]["orders"][0]["ticker"] = "BBB"
+    with pytest.raises(arena_mail.ArenaDigestError):
+        arena_mail.render_digest(digest, report=report)
+
+
 def test_already_accepted_session_does_not_send_or_confirm_again(mail_case):
     mail_case.prepare = response({"status": "accepted"})
     arena_mail.send_arena_digest(expected_session=REPORT_DAY)
@@ -577,7 +591,7 @@ def test_recovery_of_already_accepted_mail_is_not_a_second_send(monkeypatch, mai
 def test_recovery_workflow_is_arena_only_with_a_separate_delivery_lock():
     from pathlib import Path
     workflow = (Path(__file__).parents[1] / ".github/workflows/arena-mail-recovery.yml").read_text()
-    assert 'cron: "35 7 * * 1-5"' in workflow
+    assert 'cron: "35 7 * * 1-6"' in workflow
     assert 'cron: "35 10 * * 1-5"' in workflow
     assert "group: stock-signal-lab-arena-close-mail" in workflow
     assert "cancel-in-progress: false" in workflow

@@ -847,6 +847,19 @@ def _yahoo_statement_snapshot(stock: object, *, financial_currency: str = "") ->
     return {key: value for key, value in metrics.items() if value is not None}
 
 
+def fundamental_symbol_matches(ticker: str, info: dict) -> bool:
+    """Reject explicit contradictions before mixing providers or using a cache."""
+    if "symbol" not in info:
+        return True  # Some partial SEC payloads carry no quote symbol.
+    reported = info["symbol"]
+    if not isinstance(reported, str) or not reported.strip():
+        return False
+    try:
+        return normalize_ticker(reported) == normalize_ticker(ticker)
+    except ValueError:
+        return False
+
+
 def download_fundamental_snapshot(ticker: str) -> dict[str, object]:
     """Combina una fotografía de Yahoo con cuentas oficiales SEC disponibles.
 
@@ -912,6 +925,8 @@ def download_fundamental_snapshot(ticker: str) -> dict[str, object]:
         warnings.append(f"Yahoo no pudo aportar fundamentales de {symbol}: {exc}")
     if not isinstance(info, dict):
         info = {}
+    if not fundamental_symbol_matches(symbol, info):
+        raise DataDownloadError("Fundamentales de otro instrumento", code="instrument_mismatch")
     yahoo = {key: value for key, value in info.items() if key in fields}
     yahoo.setdefault("symbol", symbol)
     accounting_fields = {

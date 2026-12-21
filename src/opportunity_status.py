@@ -16,7 +16,7 @@ def measured_count_label(count: int, *, available: int, total: int) -> str:
     return f"≥ {count}" if available < total else str(count)
 
 
-def opportunity_coverage(rows, *, reference_date=None):
+def opportunity_coverage(rows, *, reference_date=None, expected_sessions=None):
     """Count only dated, recent calculations, without changing engine results.
 
     Historical rows remain available in the caller's table, but neither a
@@ -29,6 +29,17 @@ def opportunity_coverage(rows, *, reference_date=None):
     for row in rows:
         if row.get("Comprobación") not in {"Actualizado en esta sesión", VERIFIED_RADAR_READING}:
             continue
+        if expected_sessions is not None:
+            session = expected_sessions.get(row.get("Ticker"))
+            currency = row.get("Moneda")
+            price = row.get("Cierre")
+            if (not session or str(row.get("Fecha"))[:10] != session
+                    or not isinstance(currency, str) or not currency.isascii()
+                    or not currency.isalpha() or not currency.isupper()
+                    or len(currency) != 3 or currency in {"XXX", "ZZZ", "NAN"}
+                    or not isinstance(price, (int, float)) or isinstance(price, bool)
+                    or not isfinite(price) or price <= 0):
+                continue
         score = row.get("Momento entrada")
         try:
             valid_score = not isinstance(score, bool) and isfinite(float(score)) and 0 <= float(score) <= 100

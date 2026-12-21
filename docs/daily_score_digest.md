@@ -57,15 +57,26 @@ destinatarios o mensajes completos de error SMTP en las entregas.
 
 ## Horario y entrega
 
-Se reutiliza el workflow existente: 23:00 en Europe/Madrid, lunes a viernes,
-adaptado al cambio horario. GitHub Actions puede retrasar la ejecución; no se
-promete entrega al minuto. Los arranques entre medianoche y las 05:59 conservan
-la fecha objetivo de la tarde anterior; el viernes puede completarse el sábado.
-Existe un intento de recuperación a las 01:17, de martes a sábado, en el mismo
-workflow y sujeto a la misma reserva persistente. No es un segundo resumen.
-Después de las 06:00, un arranque programado fuera de ventana termina con error
-visible en Actions, no con un falso éxito. Sin ninguna sesión nueva completada,
-no se repite el resumen anterior. Los push/PR no envían correos de prueba.
+Stock comprueba la última sesión XNYS cerrada tras el margen de publicación,
+el día del cierre y el siguiente en Madrid (también el sábado para el viernes).
+Se activa a las 22:53 y 23:00 de lunes a viernes, a las 01:17, 07:49 y 10:49
+de martes a sábado y al terminar el Radar programado en main. El Radar tiene
+un segundo turno nocturno en el minuto 07, además del minuto 37 de cada hora.
+GitHub puede retrasar los arranques; un intento no implica aceptación de SMTP.
+
+Si la revisión de Stock sigue abierta o faltan observaciones de los cierres
+esperados, se espera sin reservar el correo hasta ocho horas desde el cierre
+real (incluidos cierres anticipados). Completada la revisión puede salir antes.
+Después se admite un resumen parcial explícito, nunca uno sin evidencia válida.
+La fotografía de posiciones vigente se concilia por cuenta con movimientos
+posteriores, sin añadir compras anteriores omitidas en esa fotografía.
+
+Arena evalúa su propio universo: si la política de solo verificados deja
+pendientes, aplaza la primera selección durante el mismo margen. No exige
+datos de mercados ajenos a la liga ni modifica las rondas guardadas. Se añade
+la recuperación del sábado a las 07:35. Tras la apertura solo cabe un estado
+identificado como tal; no se crean decisiones retroactivas. Los dos procesos
+usan reservas independientes y los push/PR no envían correos de prueba.
 
 La fecha objetivo limita las descargas y la actualidad de las señales. La fecha
 de generación y los controles de cierre conservan el reloj real: no se retrodata

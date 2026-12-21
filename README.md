@@ -434,10 +434,12 @@ esa temporada en dos bots validados: cualquier comparación adicional necesitar�
 registradas antes de observar resultados e historial suficiente. No se selecciona un
 ganador retrospectivamente ni se rellenan rentabilidades inexistentes.
 
-El workflow `.github/workflows/daily-alerts.yml` se programa a las 23:00 de Madrid
-de lunes a viernes, con recuperación a las 01:17 de martes a sábado. Tolera retrasos
-hasta las 05:59 conservando la fecha del cierre anterior y sin duplicar el correo
-de una misma sesión. También puede iniciarse manualmente. Véanse los límites de
+El workflow `.github/workflows/daily-alerts.yml` comprueba el cierre a las 22:53 y
+23:00 de Madrid de lunes a viernes, tras la recogida automática y en recuperaciones
+a las 01:17, 07:49 y 10:49 de martes a sábado. Si aún faltan análisis, se da al
+Radar hasta ocho horas desde el cierre oficial de Nueva York para completarlos.
+Después se admite cobertura parcial con evidencia válida y reserva por sesión.
+También puede iniciarse manualmente. Véanse los límites de
 entrega en `docs/daily_score_digest.md`. Necesita cuatro secretos de GitHub:
 `SUPABASE_URL`, `SUPABASE_SECRET_KEY`, `EMAIL_SMTP_USERNAME` y
 `EMAIL_SMTP_PASSWORD` (los dos últimos corresponden al Gmail del proyecto; el host,

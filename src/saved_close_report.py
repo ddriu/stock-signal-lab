@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from datetime import timedelta
 
 import exchange_calendars
 import pandas as pd
@@ -18,11 +19,14 @@ from src.daily_digest import (
 from src.instruments import resolve_analysis_ticker
 from src.arena_universe import read_arena_universe_policy
 from src.journal import validate_radar_checkpoint_owner
-from src.portfolio_snapshot import latest_portfolio_snapshot
+from src.portfolio_snapshot import read_portfolio_scope
 from src.storage import GROUP_PORTFOLIO_OWNER
 from src.supabase_journal import JournalStorageError
 
 SAVED_CLOSE_REPORT_VERSION = "saved-close-report-v1"
+# From the actual XNYS close (including half days). A complete review can
+# publish immediately; never freeze an early subset while Radar catches up.
+REVIEW_GRACE = timedelta(hours=8)
 _SNAPSHOT_TICKER_BATCH_SIZE = 25
 
 
@@ -130,11 +134,9 @@ def _catalog_for_close(journal, owner):
     favorites = _symbols(favorites_frame.get("ticker", []))
     names = {str(row["ticker"]): row.get("name") or row["ticker"]
              for row in favorites_frame.to_dict("records") if isinstance(row.get("ticker"), str)}
-    positions = _owner_frame(journal.open_positions(), owner)
+    latest, positions = read_portfolio_scope(journal)
     held = _symbols(positions.get("ticker", []))
-    snapshots = _owner_frame(journal.list_portfolio_snapshot_positions(), owner)
-    if not snapshots.empty:
-        latest, _ = latest_portfolio_snapshot(snapshots)
+    if not latest.empty:
         held |= _symbols(latest.get("analysis_ticker", []))
         for row in latest.to_dict("records"):
             if isinstance(row.get("analysis_ticker"), str):
@@ -186,7 +188,7 @@ def read_group_closing_rows(journal, *, reference_time, exclude=()):
 
 
 def archive_saved_close_report(journal, *, reference_time=None, include_methods=False,
-                               stock_only=False) -> SavedCloseReportResult:
+                               stock_only=False, defer_incomplete=False) -> SavedCloseReportResult:
     """Read only this journal's universe; append its exact immutable report.
 
     No preference enumeration, provider download, alert claim, SMTP, simulation,
@@ -208,6 +210,14 @@ def archive_saved_close_report(journal, *, reference_time=None, include_methods=
         favorite_tickers=favorites, held_tickers=held, company_names=names, reference_time=clock,
         arena_universe_policy=arena_universe_policy, arena_policy_owner=owner,
         include_methods=include_methods)
+    if defer_incomplete and clock < exchange_calendars.get_calendar("XNYS").session_close(session) + REVIEW_GRACE:
+        # Inspect the rows we would actually seal. A missing, old or price-only
+        # checkpoint cannot establish that the current analysis is complete.
+        # Arena has a narrower, consent-bound universe than the Stock digest.
+        missing = (sum(1 for row in report["rows"] if row.get("session") and not row.get("snapshot_id"))
+                   if stock_only else (report.get("arena_universe") or {}).get("pending_count", 0))
+        if missing:
+            return SavedCloseReportResult(status="pending_review", session=session, row_count=len(report["rows"]))
     if stock_only:
         # A Stock digest must never replace a pinned Arena decision baseline or
         # use its authorization as a prerequisite to reach SMTP.

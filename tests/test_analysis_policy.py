@@ -235,6 +235,19 @@ def test_position_contexts_accept_existing_manual_plan_and_thesis_marker():
     assert "salida" in enriched[0]["Gestión posición"]
 
 
+@pytest.mark.parametrize("accounting", [
+    "Rentabilidad % tomada de captura; coste implícito estimado, no base fiscal verificada.",
+    "Coste FIFO reconstruido del CSV TR hasta 13/10; EUR ISIN: ABC",
+])
+def test_accounting_is_not_a_thesis(accounting):
+    row = {"analysis_ticker": "TEST", "comments": accounting}
+    context = position_contexts_from_snapshot([row])["TEST"]
+    assert context["prior_comments"] == accounting
+    assert context["thesis_status"] == "not_documented" and context["thesis"] is None
+    row["comments"] += "\nCrecimiento recurrente"
+    assert position_contexts_from_snapshot([row])["TEST"]["thesis"] == "Crecimiento recurrente"
+
+
 def test_freeform_comments_are_preserved_without_guessing_horizon():
     context = position_contexts_from_snapshot([{"analysis_ticker": "TEST", "comments": "Mi tesis original, sin fecha fija"}])["TEST"]
     assert context["thesis"] == "Mi tesis original, sin fecha fija"

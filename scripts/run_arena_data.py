@@ -151,7 +151,12 @@ def main(*, now=None) -> int:
                 # The independent Radar collector already owns provider work.
                 # Even after opening this only seals existing observations;
                 # the downstream request can then be a status summary only.
-                archive_saved_close_report(journal, reference_time=reference_clock, include_methods=True)
+                archive = archive_saved_close_report(journal, reference_time=reference_clock,
+                    include_methods=True, defer_incomplete=session is not None)
+                if archive.status == "pending_review":
+                    print(f"Arena datos: cobertura parcial del {target}; se espera al Radar sin fijar la ronda.")
+                    _stage_output(status="pending_review", report_session=target, report_id="")
+                    return 0
                 saved = _authorized_saved_report(journal, target, reference_clock, closing_worker=True)
             state = ("pending_data" if saved is None else "ready" if session is not None
                      else "status_only")

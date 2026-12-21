@@ -58,6 +58,12 @@ elif scenario == "missing_coverage_helper":
         pass
     else:
         raise AssertionError("The old digest unexpectedly supported coverage UI")
+elif scenario == "old_close_evidence":
+    import src.runtime_compat as compat
+    compat.RADAR_CLOSE_RUNTIME_VERSION = "radar-pause-runtime-v1"
+    sys.modules["src.saved_close_report"].archive_saved_close_report = lambda *, stock_only: None
+    sys.modules["src.opportunity_status"].opportunity_coverage = lambda rows, reference_date=None: {}
+    del sys.modules["src.opportunity_catalog"]._verified_entry
 elif scenario == "old_compat":
     import src.runtime_compat as compat
     del compat.RUNTIME_COMPAT_VERSION
@@ -82,8 +88,15 @@ with patch("requests.sessions.Session.request", side_effect=AssertionError("No n
 
 expected = [] if scenario == "current" else [name for name in ANALYSIS_MODULE_ORDER
     if not (scenario in {"missing_digest_helpers", "missing_coverage_helper"} and name == "src.daily_digest_ui")]
-if scenario == "old_compat":
+if scenario in {"old_compat", "old_close_evidence"}:
     expected.insert(0, "src.runtime_compat")
+if scenario == "old_close_evidence":
+    expected.extend(["src.opportunity_catalog", "src.opportunity_status"])
+    import inspect
+    assert "defer_incomplete" in inspect.signature(app.archive_saved_close_report).parameters
+    assert app.opportunity_coverage([], expected_sessions={})["available"] == 0
+    assert sys.modules["src.radar_cycle"].RadarInputReader is app.RadarInputReader
+    assert sys.modules["src.radar_cycle"].read_portfolio_scope is sys.modules["src.portfolio_snapshot"].read_portfolio_scope
 assert reloaded == expected, (reloaded, expected)
 ui = importlib.import_module("src.daily_digest_ui")
 assert callable(ui.render_daily_score_page)
@@ -110,6 +123,6 @@ with patch.object(importlib, "reload", side_effect=AssertionError("No repeated r
 
 
 @pytest.mark.parametrize("scenario", ["missing_digest_helpers", "old_provider", "old_quality",
-                                     "stale_consumer_binding", "old_virtual_digest", "old_snapshot_storage", "missing_coverage_helper", "old_compat", "current"])
+                                     "stale_consumer_binding", "old_virtual_digest", "old_snapshot_storage", "missing_coverage_helper", "old_compat", "old_close_evidence", "current"])
 def test_ordered_runtime_repair_preserves_bindings_and_never_repeats_for_current_modules(scenario):
     _run(scenario)

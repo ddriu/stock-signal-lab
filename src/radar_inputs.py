@@ -8,7 +8,8 @@ from threading import BoundedSemaphore
 
 import pandas as pd
 
-from src.data_loader import FUNDAMENTAL_SNAPSHOT_VERSION, download_fundamental_snapshot, download_prices
+from src.data_loader import (FUNDAMENTAL_SNAPSHOT_VERSION, download_fundamental_snapshot,
+                             download_prices, fundamental_symbol_matches)
 from src.data_sources import benchmark_for_ticker, sector_benchmark
 from src.growth_momentum import growth_fundamental_status
 from src.hourly_market_refresh import _json_value
@@ -207,6 +208,8 @@ class RadarInputReader:
         for row in self.store.read_many("fundamentals", result.prices):
             stamp = pd.Timestamp(row["observed_at"])
             info = row["payload"]
+            if not isinstance(info, dict) or not fundamental_symbol_matches(row["symbol"], info):
+                continue
             status = growth_fundamental_status(info)
             ttl = FUNDAMENTAL_TTL if status == "complete" else PARTIAL_FUNDAMENTAL_TTL
             if (pd.Timedelta(0) <= self.observed_clock() - stamp < ttl
@@ -224,6 +227,9 @@ class RadarInputReader:
         for symbol, info in values.items():
             if not isinstance(info, dict) or info.get("_fundamental_error"):
                 result.diagnostics.setdefault(symbol, "fundamentals_incomplete")
+                continue
+            if not fundamental_symbol_matches(symbol, info):
+                result.diagnostics.setdefault(symbol, "instrument_mismatch")
                 continue
             result.fundamentals[symbol] = info
             try:
