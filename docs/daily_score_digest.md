@@ -64,6 +64,24 @@ de martes a sábado y al terminar el Radar programado en main. El Radar tiene
 un segundo turno nocturno en el minuto 07, además del minuto 37 de cada hora.
 GitHub puede retrasar los arranques; un intento no implica aceptación de SMTP.
 
+Si una revisión queda a medias, el Radar la reanuda desde el último bloque
+guardado. Cuando termina, el siguiente arranque puede reintentar fallos
+recuperables si han pasado al menos 15 minutos desde el inicio de la revisión.
+Los nuevos cierres tienen prioridad. Los análisis completos de la misma sesión
+se conservan; los fundamentales parciales esperan cuatro horas desde la
+observación de cada valor, salvo que la caché reciba antes datos completos.
+Una serie rechazada solo se sustituye si la nueva
+supera todas las comprobaciones de identidad, moneda, histórico y sesión.
+
+En los arranques por horario de cada correo en `main`, antes de preparar el
+informe, se dedica un máximo de seis minutos al Radar (ocho de límite del
+paso), dejando al menos diez minutos de margen previsto antes de la apertura
+de EE. UU. Se respeta una revisión activa y se omite la recuperación si Stock
+ya tiene reserva o Arena ya tiene informe autorizado, según el canal. Este
+paso no envía correo ni llama a modelos. Si falla, cada canal sigue aplicando
+sus propios controles sobre los datos guardados. Las ejecuciones manuales y
+las encadenadas mediante `workflow_run` no repiten este paso.
+
 Si la revisión de Stock sigue abierta o faltan observaciones de los cierres
 esperados, se espera sin reservar el correo hasta ocho horas desde el cierre
 real (incluidos cierres anticipados). Completada la revisión puede salir antes.

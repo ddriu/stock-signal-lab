@@ -11,7 +11,7 @@ import sys
 from threading import RLock
 
 RUNTIME_COMPAT_VERSION = "arena-universe-runtime-v3"
-RADAR_CLOSE_RUNTIME_VERSION = "radar-evidence-runtime-v2"
+RADAR_CLOSE_RUNTIME_VERSION = "radar-recovery-runtime-v3"
 JOURNAL_RESOURCE_VERSION = "radar-close-storage-v1"
 
 # Keep one lock for concurrent app reruns, including when this module itself
@@ -57,6 +57,7 @@ _KEYWORD_CONTRACTS = (
     ("src.saved_close_report", "archive_saved_close_report", "stock_only"),
     ("src.saved_close_report", "archive_saved_close_report", "defer_incomplete"),
     ("src.data_loader", "_download_yahoo_chart_prices", "defer_invalid_adjustments"),
+    ("src.data_loader", "download_prices", "require_chart_metadata"),
     ("src.alert_runner", "run_daily_alerts", "analysis_only"),
 )
 _FUNCTIONS = {

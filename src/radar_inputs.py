@@ -4,6 +4,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import timedelta
+from functools import partial
 from threading import BoundedSemaphore
 
 import pandas as pd
@@ -12,7 +13,7 @@ from src.data_loader import (FUNDAMENTAL_SNAPSHOT_VERSION, download_fundamental_
                              download_prices, fundamental_symbol_matches)
 from src.data_sources import benchmark_for_ticker, sector_benchmark
 from src.growth_momentum import growth_fundamental_status
-from src.hourly_market_refresh import _json_value
+from src.hourly_market_refresh import _json_value, fundamental_metadata
 from src.hourly_market_schedule import (
     DAILY_CLOSE_PUBLICATION_MARGIN, DailyPriceValidationError, _calendar,
     validated_completed_daily_prices,
@@ -110,7 +111,7 @@ class RadarInputReader:
         self.start = self.now.date() - timedelta(days=max(2, history_days))
         self.auto_adjust = auto_adjust
         self.timeout = timeout
-        self.price_loader = price_loader or download_prices
+        self.price_loader = price_loader or partial(download_prices, require_chart_metadata=True)
         self.fundamental_loader = fundamental_loader or download_fundamental_snapshot
         self.observed_clock = observed_clock or (lambda: pd.Timestamp.now(tz="UTC"))
         self.reference_attempts = set()
@@ -233,9 +234,7 @@ class RadarInputReader:
                 continue
             result.fundamentals[symbol] = info
             try:
-                if not self.store.put("fundamentals", symbol, _json_value(info),
-                        {"source_version": FUNDAMENTAL_SNAPSHOT_VERSION,
-                         "currency": info.get("currency"), "sector": info.get("sector")},
+                if not self.store.put("fundamentals", symbol, _json_value(info), fundamental_metadata(info),
                         observed_at=self.observed_clock()):
                     result.diagnostics.setdefault(symbol, "storage_failed")
             except (MarketCacheError, ValueError, TypeError):
