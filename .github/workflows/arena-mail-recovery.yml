@@ -45,6 +45,16 @@ jobs:
           python-version: "3.12"
           cache: pip
       - run: python -m pip install -r requirements.txt
+      - name: Recuperar cierres pendientes sin correo ni modelos
+        if: github.event_name == 'schedule'
+        timeout-minutes: 8
+        continue-on-error: true
+        env:
+          RADAR_OWNER: ${{ github.repository_owner }}
+          RADAR_REPORT: arena
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+        run: python -m scripts.recover_radar_before_report
       - name: Preparar datos e informe privados, sin correo ni modelos
         id: arena_data
         if: ${{ !cancelled() }}

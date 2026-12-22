@@ -11,6 +11,7 @@ from typing import Callable
 from urllib.parse import quote
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import numpy as np
 import pandas as pd
 import requests
 import yfinance as yf
@@ -28,6 +29,7 @@ FUNDAMENTAL_SNAPSHOT_VERSION = "dated_statement_fallback_v2"
 PRICE_VALIDATION_VERSION = "completed-session-ohlc-order-v1"
 STOOQ_DAILY_URL = "https://stooq.com/q/d/l/"
 YAHOO_CHART_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
+YAHOO_CHART_BACKUP = "https://query2.finance.yahoo.com/v8/finance/chart/{symbol}"
 # yfinance versions within our supported range can share download scratch
 # state. Only its fallback uses this lock; independent Chart requests remain
 # concurrent and the Radar caller still bounds its own wait.
@@ -431,6 +433,44 @@ def _yahoo_daily_session_index(symbol: str, timestamps, metadata: dict) -> pd.Da
     return local.normalize().tz_localize(None)
 
 
+def _final_yahoo_bar(symbol, frame, timestamps, metadata, closes, adjusted):
+    """Recognize a trailing, close-less placeholder followed by its final bar.
+
+    Never combine two bars or choose between two prices. The daily opening
+    placeholder must be identical in every field it provides, and the final
+    record must be independently identified by the exchange and provider.
+    """
+    from src.hourly_market_schedule import _calendar
+
+    if (len(frame) < 2 or frame.index[-2] != frame.index[-1]
+            or frame.index.duplicated().sum() != 1 or not frame.index.is_monotonic_increasing
+            or not isinstance(adjusted, list) or len(adjusted) != len(frame)
+            or not isinstance(closes, list) or len(closes) != len(frame)
+            or adjusted[-2] is not None or closes[-2] is not None
+            or metadata.get("regularMarketTime") != timestamps[-1]):
+        return False
+    for column in ("Open", "High", "Low", "Volume"):
+        first, last = frame[column].iloc[-2:]
+        if pd.isna(first) or first != last:
+            return False
+    calendar = _calendar(symbol)
+    day = frame.index[-1]
+    if calendar is None or not calendar.is_session(day):
+        return False
+    opened, final = pd.to_datetime(timestamps[-2:], unit="s", utc=True)
+    close, price = closes[-1], metadata.get("regularMarketPrice")
+    # Yahoo encodes chart prices as binary32 but the summary as decimals.
+    # Only use this comparison as corroboration, never to change an OHLC.
+    limits = np.finfo(np.float32)
+    return (opened == calendar.session_open(day)
+            and calendar.session_close(day) <= final <= pd.Timestamp.now(tz="UTC")
+            and all(type(value) in (float, int) and float(limits.tiny) <= value <= float(limits.max)
+                    for value in (price, close))
+            and np.float32(price) == np.float32(close)
+            and type(adjusted[-1]) in (float, int) and math.isfinite(adjusted[-1])
+            and adjusted[-1] > 0)
+
+
 def _download_yahoo_chart_prices(
     symbol: str,
     start_ts: pd.Timestamp,
@@ -438,6 +478,7 @@ def _download_yahoo_chart_prices(
     *,
     auto_adjust: bool,
     defer_invalid_adjustments: bool = False,
+    backup: bool = False,
 ) -> pd.DataFrame:
     """Consulta el endpoint de gráficos de Yahoo sin depender de cookies.
 
@@ -451,7 +492,7 @@ def _download_yahoo_chart_prices(
     end_utc = (end_ts + timedelta(days=1)).tz_localize("UTC")
     try:
         response = requests.get(
-            YAHOO_CHART_URL.format(symbol=quote(symbol, safe="")),
+            (YAHOO_CHART_BACKUP if backup else YAHOO_CHART_URL).format(symbol=quote(symbol, safe="")),
             params={
                 "period1": int(start_utc.timestamp()),
                 "period2": int(end_utc.timestamp()),
@@ -460,7 +501,7 @@ def _download_yahoo_chart_prices(
                 "includeAdjustedClose": "true",
             },
             headers={"User-Agent": "Mozilla/5.0 stock-signal-lab/1.0"},
-            timeout=20,
+            timeout=8 if defer_invalid_adjustments else 20,
         )
         response.raise_for_status()
         payload = response.json()
@@ -490,6 +531,12 @@ def _download_yahoo_chart_prices(
 
         adjusted = indicators.get("adjclose") or []
         adjusted_values = adjusted[0].get("adjclose") if adjusted else None
+        if not frame.index.is_unique:
+            if not _final_yahoo_bar(symbol, frame, timestamps, metadata, quote_values.get("close"), adjusted_values):
+                raise DataDownloadError("Conflicting daily sessions", code="invalid_date_labels")
+            frame = frame.iloc[~frame.index.duplicated(keep="last")].copy()
+            adjusted_values = adjusted_values[:-2] + adjusted_values[-1:]
+            frame.attrs["confirmed_final_bar"] = frame.index[-1].date().isoformat()
         prices = ["Open", "High", "Low", "Close"]
         missing = frame[prices].isna().all(axis=1)
         if missing.any():
@@ -531,6 +578,7 @@ def download_prices(
     auto_adjust: bool = True,
     validator: Callable[[str, pd.DataFrame], pd.DataFrame] | None = None,
     prefer_metadata: bool = False,
+    require_chart_metadata: bool = False,
 ) -> pd.DataFrame:
     """Descarga OHLCV diario y devuelve un índice temporal ordenado.
 
@@ -569,7 +617,14 @@ def download_prices(
             defer_invalid_adjustments=validator is not None)),
         ("Stooq", lambda: _download_stooq_prices(symbol, start_ts, end_ts)),
     )
-    if prefer_metadata:
+    if require_chart_metadata:
+        # Radar requires a source-declared currency, exchange date and
+        # adjustment basis. yf.download lacks the first and Stooq the last.
+        # Never let those fallbacks mask the reason for a failed chart.
+        sources = (sources[1], ("Yahoo Finance (serie alternativa)", lambda:
+            _download_yahoo_chart_prices(symbol, start_ts, end_ts, auto_adjust=auto_adjust,
+                defer_invalid_adjustments=validator is not None, backup=True)))
+    elif prefer_metadata:
         # Strict review consumers need currency and timezone as well as OHLC.
         # The chart response carries all three, avoiding a predictable extra
         # request when yfinance's DataFrame omits the price's unit metadata.
@@ -617,13 +672,25 @@ def download_prices(
             if not isinstance(code, str) or not code.replace("_", "").isalpha():
                 code = "provider_unavailable"
             attempts.append({"provider": provider, "code": code})
+            if require_chart_metadata:
+                # Retry transient failures only. Do not retry rate limits,
+                # conflicting identities or known invalid historical bars.
+                status = getattr(getattr(exc.__cause__, "response", None), "status_code", None)
+                if (status in (401, 403, 429) or code not in
+                        {"download_unavailable", "provider_unavailable", "no_data",
+                         "missing_completed_close", "stale_close"}):
+                    break
     codes = {item["code"] for item in attempts}
     code = next((value for value in (
         "currency_mismatch", "instrument_mismatch", "invalid_ohlc", "invalid_date_labels",
         "stale_close", "adjustment_unverified", "unverified_session_labels", "unsupported_market",
         "missing_completed_close", "no_data",
     ) if value in codes), "download_unavailable")
-    if prefer_metadata and attempts and attempts[0]["code"] == "missing_completed_close":
+    if require_chart_metadata:
+        code = next((item["code"] for item in reversed(attempts)
+                     if item["code"] not in {"download_unavailable", "provider_unavailable"}),
+                    "provider_unavailable")
+    elif prefer_metadata and attempts and attempts[0]["code"] == "missing_completed_close":
         code = "missing_completed_close"
     raise DataDownloadError(
         f"No encontramos precios validados para {symbol} en ese periodo. "

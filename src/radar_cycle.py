@@ -12,24 +12,33 @@ import pandas as pd
 from config import StrategyConfig
 from src.analysis_policy import _snapshot_id
 from src.analysis_snapshots import persist_analysis_batch_snapshots
+from src.data_loader import FUNDAMENTAL_SNAPSHOT_VERSION
 from src.data_sources import benchmark_for_ticker
 from src.entry_data_gate import normalized_quote_currency_verified
 from src.growth_momentum import growth_fundamental_status
 from src.hourly_market_refresh import market_universe
+from src.market_cache import MarketCacheError, MarketCacheStore
 from src.navigation import merge_analysis_ticker_sources
 from src.portfolio_snapshot import read_portfolio_scope
 from src.price_units import normalize_price_frame_units, PriceUnitError
 from src.radar_analysis import prepare_data, _enrich_current_analysis_policy
-from src.radar_inputs import RadarInputReader, published_sessions
+from src.radar_inputs import PARTIAL_FUNDAMENTAL_TTL, RadarInputReader, published_sessions
 from src.radar_review import BATCH_SIZE, RadarOutcome, RadarReview
 from src.signal_engine import evaluate_latest_signal
 from src.supabase_journal import JournalStorageError
 
 DEFAULT_HISTORY_DAYS = 365 * 5
+# GitHub can bunch two scheduled runs into the same hour. Do not lose the
+# second collection opportunity, but never retry inside a sweep or on a rerun.
+RECOVERY_DELAY = timedelta(minutes=15)
 RECOVERY_CODES = frozenset({
     "no_data", "stale_close", "currency_unverified", "provider_timeout", "provider_busy",
     "missing_completed_close", "provider_unavailable", "reference_unavailable", "storage_failed",
     "fundamentals_incomplete", "instrument_mismatch",
+    # A rejected provider response is not a permanent property of the listing.
+    # The next attempt must validate the entire replacement series as usual.
+    "invalid_ohlc", "adjustment_unverified", "invalid_date_labels", "unverified_session_labels",
+    "currency_mismatch", "analysis_unavailable",
 })
 
 
@@ -84,8 +93,33 @@ def new_cycle(journal, review, universe, *, now, strategy, history_days, auto_ad
         return review
     prior = dict(review.outcomes) if review and review.sessions and review.context == context else {}
     kept = {ticker: result for ticker, result in prior.items()
-            if ticker in sessions and review.sessions.get(ticker) == sessions.get(ticker)
-            and not refresh and result.diagnostic_code not in retry_codes}
+            if not refresh and ticker in sessions and review.sessions[ticker] == sessions[ticker]}
+    retries = {ticker for ticker, result in kept.items()
+               if result.status not in {"complete", "price_only"} and result.diagnostic_code in retry_codes}
+    partial = [t for t in retries if kept[t].diagnostic_code == "fundamentals_incomplete"]
+    if partial:
+        # A retry for an unrelated price resets review.started_at. Only the
+        # age of this instrument's own cached statement can defer its retry.
+        try:
+            cache = MarketCacheStore(journal)
+            for offset in range(0, len(partial), 50):
+                for head in cache.heads(partial[offset:offset + 50], kind="fundamentals"):
+                    age = pd.Timestamp(now) - pd.Timestamp(head["observed_at"])
+                    meta = head["metadata"]
+                    if (pd.Timedelta(0) <= age < PARTIAL_FUNDAMENTAL_TTL
+                            and meta.get("source_version") == FUNDAMENTAL_SNAPSHOT_VERSION
+                            and meta.get("growth_status") != "complete"):
+                        retries.discard(head["symbol"])
+        except MarketCacheError:
+            # Missing cache evidence must not prevent price recovery. The
+            # input reader validates every response again before analysis.
+            pass
+    if retries:
+        # A bad series from an earlier venue must not consume the time budget
+        # before new closes get their first attempt. Persist that order on resume.
+        tickers.sort(key=retries.__contains__)
+        for ticker in retries:
+            del kept[ticker]
     if synchronized and set(kept) == set(prior):
         return review
     candidate = RadarReview.start(tickers, context, now, revision=review.revision + 1 if review else 1,
@@ -272,10 +306,8 @@ def scheduled_cycle(journal, *, now=None, max_batches=32, time_budget=900,
             and instant - review.started_at < timedelta(minutes=45)):
         return review
     retry_codes = frozenset()
-    if review and not review.pending and instant - review.started_at >= timedelta(hours=1):
+    if review and not review.pending and instant - review.started_at >= RECOVERY_DELAY:
         retry_codes = RECOVERY_CODES
-        if instant - review.started_at < timedelta(hours=4):
-            retry_codes = retry_codes - {"fundamentals_incomplete"}
     review = new_cycle(journal, review, tickers, now=instant, strategy=strategy,
         history_days=DEFAULT_HISTORY_DAYS, auto_adjust=True, retry_codes=retry_codes)
     if not review or not review.pending or monotonic() >= deadline:

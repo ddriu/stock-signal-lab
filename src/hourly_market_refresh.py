@@ -9,6 +9,7 @@ from __future__ import annotations
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from functools import partial
 from io import StringIO
 import logging
 import math
@@ -18,6 +19,7 @@ import pandas as pd
 from src.data_loader import (FUNDAMENTAL_SNAPSHOT_VERSION, download_prices,
                              download_fundamental_snapshot, fundamental_symbol_matches)
 from src.data_sources import download_ecb_fx_snapshot, benchmark_for_ticker, sector_benchmark
+from src.growth_momentum import growth_fundamental_status
 from src.hourly_market_schedule import price_refresh_due, completed_daily_prices, _calendar
 from src.instruments import resolve_analysis_ticker
 from src.market_cache import MarketCacheStore, encode_prices
@@ -81,6 +83,13 @@ def market_universe(journal, *, limit=200):
     return result
 
 
+def fundamental_metadata(info):
+    """Hints for scheduling only. Analysis always verifies the cached payload."""
+    return {"source_version": FUNDAMENTAL_SNAPSHOT_VERSION,
+            "growth_status": growth_fundamental_status(info),
+            "currency": info.get("currency"), "sector": info.get("sector")}
+
+
 def _daily_due(row, now):
     if row is None:
         return True
@@ -105,7 +114,9 @@ def refresh_market_cache(journal, *, now=None, bootstrap=False, max_symbols=200,
     if not 1 <= max_symbols <= 200 or not 0 <= fundamental_limit <= (200 if bootstrap else 25):
         raise ValueError("Invalid collection limits")
     clock = clock or (lambda: pd.Timestamp.now(tz="UTC"))
-    price_loader = price_loader or download_prices
+    # Store the original unit (e.g. GBp, not just its display currency GBP)
+    # in the series so the strict close reader can reuse it without guessing.
+    price_loader = price_loader or partial(download_prices, prefer_metadata=True)
     fundamental_loader = fundamental_loader or download_fundamental_snapshot
     fx_loader = fx_loader or download_ecb_fx_snapshot
     store = MarketCacheStore(journal)
@@ -130,9 +141,7 @@ def refresh_market_cache(journal, *, now=None, bootstrap=False, max_symbols=200,
                     or not fundamental_symbol_matches(ticker, info)):
                 raise ValueError("Provider fundamentals unavailable")
             info = _json_value(info)
-            if store.put("fundamentals", ticker, info,
-                    {"source_version": FUNDAMENTAL_SNAPSHOT_VERSION,
-                     "currency": info.get("currency"), "sector": info.get("sector")}, observed_at=clock()):
+            if store.put("fundamentals", ticker, info, fundamental_metadata(info), observed_at=clock()):
                 infos[ticker] = info
                 result.fundamentals_saved += 1
         except Exception as exc:
