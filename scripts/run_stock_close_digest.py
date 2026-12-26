@@ -10,10 +10,9 @@ import exchange_calendars
 import pandas as pd
 
 from src.alert_runner import _daily_digest_delivery_key
-from src.digest_schedule import daily_digest_session_date
 from src.hourly_market_schedule import DAILY_CLOSE_PUBLICATION_MARGIN
-from src.radar_review import RadarReview
-from src.saved_close_report import REVIEW_GRACE, archive_saved_close_report, latest_completed_us_session
+from src.morning_review import morning
+from src.saved_close_report import archive_saved_close_report, latest_completed_us_session
 from src.saved_digest_delivery import send_saved_close_digest
 from src.storage import GROUP_PORTFOLIO_OWNER, create_journal, load_supabase_config
 
@@ -36,7 +35,7 @@ def closing_target(now):
 
 
 def deliver_owner(journal, group, *, now, sender=None):
-    state, session, close = closing_target(now)
+    state, session, _ = closing_target(now)
     if state != "due":
         return state
     preference = journal.get_alert_preferences()
@@ -49,13 +48,8 @@ def deliver_owner(journal, group, *, now, sender=None):
     if reservation is not None:
         return "accepted_previously" if reservation == "sent" else "unconfirmed_not_retried"
 
-    review = RadarReview.from_checkpoint(journal.get_radar_review_checkpoint())
-    # Give a current, pending queue time to finish. With a sustained outage,
-    # allow a clearly partial digest later, but never claim an empty archive.
-    clock = pd.Timestamp(now)
-    if (clock < close + REVIEW_GRACE and review and review.pending
-            and review.mode == "analysis" and review.sessions
-            and session in review.sessions.values()):
+    window = morning(session, stock=True)
+    if pd.Timestamp(now) < window.mail:
         return "pending_review"
     archive = archive_saved_close_report(journal, reference_time=now, include_methods=True,
                                          stock_only=True, defer_incomplete=True)
@@ -65,9 +59,8 @@ def deliver_owner(journal, group, *, now, sender=None):
         return "omitted_empty_universe"
     if archive.session != session:
         raise ValueError("Stock report does not match the scheduled session")
-    anchor = daily_digest_session_date(now=now)
     result = send_saved_close_digest(journal, report_id=archive.report_id, expected_session=session,
-        reference_time=now, sender=sender, scheduled=True, delayed=anchor is None or anchor.isoformat() != session,
+        reference_time=now, sender=sender, scheduled=True, delayed=pd.Timestamp(now) >= window.cutoff,
         group_journal=group if preference.include_group else None)
     if result.status == "already_claimed":
         return "accepted_previously" if result.ledger_status == "sent" else "unconfirmed_not_retried"
@@ -95,7 +88,7 @@ def main():
             or load_supabase_config() is None):
         _record("omitted_unscoped", "N/D")
         return 1
-    state, session, close = closing_target(clock)
+    state, session, _ = closing_target(clock)
     if state != "due":
         _record(state, session)
         return 0
@@ -126,7 +119,7 @@ def main():
 
     deferred = [preference for preference in preferences
                 if attempt(preference, clock) in PENDING_AT_CUTOFF]
-    cutoff = close + REVIEW_GRACE
+    cutoff = morning(session, stock=True).cutoff
     # A scheduler can start just before the cutoff and miss the next wake-up.
     # Keep one nearby retry in the same job, only for owners not yet sent.
     if deferred and clock < cutoff:

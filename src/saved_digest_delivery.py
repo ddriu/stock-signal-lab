@@ -14,6 +14,7 @@ from src.daily_digest import render_daily_score_email
 from src.daily_digest_storage import digest_identifier, digest_market_date, normalized_digest_report
 from src.email_sender import EmailConfigurationError, load_email_config, send_email
 from src.journal import validate_radar_checkpoint_owner
+from src.morning_review import stock_gaps
 from src.saved_close_report import latest_completed_us_session
 from src.storage import GROUP_PORTFOLIO_OWNER
 
@@ -71,6 +72,16 @@ def send_saved_close_digest(journal, *, report_id: str, expected_session: str,
     notice = ((f"Entrega retrasada del cierre {session}. Se recupera el informe guardado; "
                "no es una señal de entrada actual.") if delayed else
               f"Resumen del cierre {session}. Cada mercado conserva su fecha de cierre; no son cotizaciones en vivo.")
+    coverage = report.get("favorite_coverage")
+    if coverage:
+        checked, total = coverage["checked"], coverage["total"]
+        notice += (f" Favoritas con análisis verificado en al menos un método: {checked}/{total} compatibles."
+                   f" Faltan {total - checked}. Sin mercado compatible: {coverage['unsupported']}.")
+        if checked < total:
+            _, missing = stock_gaps(rows, report["arena_quality"]["favorite_tickers"])
+            if len(missing) == total - checked:
+                notice += " Sin verificar: " + ", ".join(sorted(missing)[:8])
+                notice += " y más en Radar." if len(missing) > 8 else "."
     if preference.include_group and group_journal is not None:
         from src.digest_methods import methods_email
         from src.saved_close_report import read_group_closing_rows

@@ -126,7 +126,7 @@ def test_radar_partial_ui_states_coverage_price_date_and_lower_bound():
     metrics = {metric.label: metric.value for metric in page.metric}
     assert metrics["Entradas fuertes"] == "≥ 1"
     assert metrics["Candidatas"] == "N/D"
-    assert metrics["Pendientes de revisar"] == "1"
+    assert metrics["Sin lectura reciente"] == "1"
     assert any("Revisión parcial: 1/2" in warning.value for warning in page.warning)
     assert any("Fechas de precio utilizadas" in caption.value for caption in page.caption)
     assert any("Reducir / vender · 0" in option for option in page.segmented_control[0].options)

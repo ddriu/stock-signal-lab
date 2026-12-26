@@ -57,21 +57,26 @@ destinatarios o mensajes completos de error SMTP en las entregas.
 
 ## Horario y entrega
 
-Stock comprueba la última sesión XNYS cerrada tras el margen de publicación,
-el día del cierre y el siguiente en Madrid (también el sábado para el viernes).
-Se activa a las 22:53 y 23:00 de lunes a viernes, a las 01:17, 07:49 y 10:49
-de martes a sábado y al terminar el Radar programado en main. El Radar tiene
-un segundo turno nocturno en el minuto 07, además del minuto 37 de cada hora.
+Horas objetivo en Madrid. El Radar consulta cada mercado según su calendario
+y margen de publicación. Tiene turnos a las 22:30 de lunes a viernes y a las
+08:30 de lunes a sábado, además de revisiones horarias y refuerzos nocturnos.
+Stock comprueba el cierre XNYS desde las 09:00 del día civil siguiente (sábado
+para el viernes), con recuperaciones a las 10:15, 12:15 y 13:30. También se
+activa al terminar el Radar programado en main, sin adelantar la entrega.
 GitHub puede retrasar los arranques; un intento no implica aceptación de SMTP.
 
 Si una revisión queda a medias, el Radar la reanuda desde el último bloque
-guardado. Cuando termina, el siguiente arranque puede reintentar fallos
-recuperables si han pasado al menos 15 minutos desde el inicio de la revisión.
+guardado. Los fallos recuperables vuelven a la cola en otro turno al cumplirse
+15 minutos desde el fallo de cada valor (en registros antiguos, desde el
+inicio de la revisión). No se repite un símbolo dentro del mismo turno.
 Los nuevos cierres tienen prioridad. Los análisis completos de la misma sesión
 se conservan; los fundamentales parciales esperan cuatro horas desde la
 observación de cada valor, salvo que la caché reciba antes datos completos.
-Una serie rechazada solo se sustituye si la nueva
-supera todas las comprobaciones de identidad, moneda, histórico y sesión.
+Si falta un ajuste histórico, se permite una consulta alternativa de Yahoo
+Chart con siete días más al inicio y el mismo fin. No es una segunda fuente
+independiente. La respuesta debe cubrir el intervalo solicitado, coincidir
+con los datos ya publicados y superar las comprobaciones de identidad,
+moneda, histórico y sesión. No se empalman series.
 
 En los arranques por horario de cada correo en `main`, antes de preparar el
 informe, se dedica un máximo de seis minutos al Radar (ocho de límite del
@@ -82,17 +87,22 @@ paso no envía correo ni llama a modelos. Si falla, cada canal sigue aplicando
 sus propios controles sobre los datos guardados. Las ejecuciones manuales y
 las encadenadas mediante `workflow_run` no repiten este paso.
 
-Si la revisión de Stock sigue abierta o faltan observaciones de los cierres
-esperados, se espera sin reservar el correo hasta ocho horas desde el cierre
-real (incluidos cierres anticipados). Completada la revisión puede salir antes.
-Después se admite un resumen parcial explícito, nunca uno sin evidencia válida.
+Antes de las 13:30 Stock exige que al menos el 95 % de favoritas compatibles
+tenga un cierre validado y al menos un método verificado. Una posición que
+no es favorita no eleva la cobertura. Cada método mantiene su propio filtro.
+Desde las 13:30 se admite un resumen parcial explícito con evidencia válida.
+Una cola vacía no prueba que todos los análisis estén disponibles.
 La fotografía de posiciones vigente se concilia por cuenta con movimientos
 posteriores, sin añadir compras anteriores omitidas en esa fotografía.
 
-Arena evalúa su propio universo: si la política de solo verificados deja
-pendientes, aplaza la primera selección durante el mismo margen. No exige
-datos de mercados ajenos a la liga ni modifica las rondas guardadas. Se añade
-la recuperación del sábado a las 07:35. Tras la apertura solo cabe un estado
+Arena sigue la próxima apertura XNYS, incluso tras festivos. Desde las 09:15
+puede preparar sin reservar correo; desde las 09:30 puede hacerlo y enviar.
+Otros turnos: 10:35, 12:35, 13:30 y 16:35, además del fin del Stock programado.
+Hasta las 13:30 se exige el 95 % de su universo evaluado. El veto de calidad
+cuenta como revisado, no como elegible. Las pendientes de la política
+«solo verificados» sí cuentan en el denominador, las plazas ajenas no.
+La cobertura parcial nunca sustituye la autorización del informe. Se
+conservan el informe común y las decisiones válidas. Tras la apertura solo cabe un estado
 identificado como tal; no se crean decisiones retroactivas. Los dos procesos
 usan reservas independientes y los push/PR no envían correos de prueba.
 

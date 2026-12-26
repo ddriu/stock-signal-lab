@@ -7,7 +7,6 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from datetime import timedelta
 
 import exchange_calendars
 import pandas as pd
@@ -17,6 +16,7 @@ from src.daily_digest import (
     build_daily_score_report, seal_daily_score_report,
 )
 from src.instruments import resolve_analysis_ticker
+from src.morning_review import arena_coverage, coverage_ready, morning, stock_coverage
 from src.arena_universe import read_arena_universe_policy
 from src.journal import validate_radar_checkpoint_owner
 from src.portfolio_snapshot import read_portfolio_scope
@@ -24,9 +24,6 @@ from src.storage import GROUP_PORTFOLIO_OWNER
 from src.supabase_journal import JournalStorageError
 
 SAVED_CLOSE_REPORT_VERSION = "saved-close-report-v1"
-# From the actual XNYS close (including half days). A complete review can
-# publish immediately; never freeze an early subset while Radar catches up.
-REVIEW_GRACE = timedelta(hours=8)
 _SNAPSHOT_TICKER_BATCH_SIZE = 25
 
 
@@ -187,6 +184,27 @@ def read_group_closing_rows(journal, *, reference_time, exclude=()):
         as_of=session, reference_time=clock, include_methods=True)["rows"]
 
 
+def _pinned_arena_close(journal, session, favorites, policy):
+    """A later manual Radar refresh must not replace the four models' shared inputs."""
+    from src.arena_data_quality import arena_report_authorized
+
+    latest = getattr(journal, "get_latest_daily_score_report", None)
+    if not callable(latest):
+        return None
+    report = latest(for_arena=True)
+    if (not isinstance(report, dict) or report.get("as_of") != session
+            or report.get("review_mode") != "saved_close_archive"
+            or not arena_report_authorized(report, expected_session=session,
+                                           owner=journal.owner, universe_policy=policy)):
+        return None
+    manifest = report["arena_quality"]
+    if manifest["favorite_tickers"] != sorted(favorites):
+        return None
+    return SavedCloseReportResult(status="verified", session=session, report_id=report["report_id"],
+        authorized=True, eligible_count=manifest["eligible_count"], valid_count=manifest["valid_count"],
+        row_count=len(report["rows"]), unchanged=True)
+
+
 def archive_saved_close_report(journal, *, reference_time=None, include_methods=False,
                                stock_only=False, defer_incomplete=False) -> SavedCloseReportResult:
     """Read only this journal's universe; append its exact immutable report.
@@ -199,29 +217,36 @@ def archive_saved_close_report(journal, *, reference_time=None, include_methods=
         raise ValueError("El archivo necesita un propietario privado explícito.")
     clock = _clock(reference_time)
     session = latest_completed_us_session(reference_time=clock)
+    window = morning(session, stock=stock_only) if defer_incomplete else None
+    if window and clock < window.start:
+        return SavedCloseReportResult(status="pending_review", session=session)
     arena_universe_policy = None if stock_only else read_arena_universe_policy(journal, reference_time=clock)
     favorites, held, names = _catalog_for_close(journal, owner)
     universe = sorted(favorites | held)
     if not universe:
         return SavedCloseReportResult(status="empty", session=session)
+    if window and not stock_only:
+        pinned = _pinned_arena_close(journal, session, favorites, arena_universe_policy)
+        if pinned:
+            return pinned
     snapshots = _read_close_snapshots(journal, owner, universe,
                                       _sessions(session, universe, clock, methods=include_methods))
     report = build_saved_close_report(snapshots,
         favorite_tickers=favorites, held_tickers=held, company_names=names, reference_time=clock,
         arena_universe_policy=arena_universe_policy, arena_policy_owner=owner,
         include_methods=include_methods)
-    if defer_incomplete and clock < exchange_calendars.get_calendar("XNYS").session_close(session) + REVIEW_GRACE:
-        # Inspect the rows we would actually seal. A missing, old or price-only
-        # checkpoint cannot establish that the current analysis is complete.
-        # Arena has a narrower, consent-bound universe than the Stock digest.
-        missing = (sum(1 for row in report["rows"] if row.get("session") and not row.get("snapshot_id"))
-                   if stock_only else (report.get("arena_universe") or {}).get("pending_count", 0))
-        if missing:
-            return SavedCloseReportResult(status="pending_review", session=session, row_count=len(report["rows"]))
+    coverage = stock_coverage(report["rows"], favorites) if stock_only else None
+    if window and clock < window.cutoff:
+        checked, total = ((coverage["checked"], coverage["total"]) if stock_only
+                          else arena_coverage(report))
+        if not coverage_ready(checked, total) or (not stock_only and not report["arena_quality"]["authorized"]):
+            return SavedCloseReportResult(status="pending_review", session=session,
+                                          row_count=total, valid_count=checked)
     if stock_only:
         # A Stock digest must never replace a pinned Arena decision baseline or
         # use its authorization as a prerequisite to reach SMTP.
         report = seal_daily_score_report({**report, "review_mode": "stock_close_digest",
+            "favorite_coverage": coverage,
             "arena_quality": {**report["arena_quality"], "authorized": False},
             "saved_close_report": {**report["saved_close_report"], "status": "stock_only"}})
     identifier = report["report_id"]

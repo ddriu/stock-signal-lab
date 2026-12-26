@@ -95,6 +95,7 @@ def test_saved_archive_uses_current_owner_policy_and_readmits_recovered_favorite
 @pytest.mark.parametrize("stock_only", [True, False])
 def test_scheduled_partial_does_not_pin_a_report_before_overnight_recovery(stock_only):
     from src.arena_universe_policy import build_arena_universe_policy
+    from src.analysis_policy import decode_policy_note
 
     early = "2026-11-24T00:56:00Z"
     journal = Journal(favorites=("SYNTH", "MISSING"))
@@ -104,12 +105,17 @@ def test_scheduled_partial_does_not_pin_a_report_before_overnight_recovery(stock
     options = dict(include_methods=True, defer_incomplete=True, stock_only=stock_only)
     waiting = archive_saved_close_report(journal, reference_time=early, **options)
     assert waiting.status == "pending_review" and not waiting.report_id and not journal.archived
-    journal.observations = pd.DataFrame([observation(), observation("MISSING", created="2026-11-24T02:44:00Z")])
-    ready = archive_saved_close_report(journal, reference_time="2026-11-24T03:00:00Z", **options)
+    rows = [observation(), observation("MISSING", created="2026-11-24T02:44:00Z")]
+    for row in rows:
+        recorded = decode_policy_note(row["note"])
+        recorded["closed_price_validation"] = {"session": row["analyzed_at"], "contract": "completed-daily-v1"}
+        row["note"] = encode_policy_note("Verified", recorded)
+    journal.observations = pd.DataFrame(rows)
+    ready = archive_saved_close_report(journal, reference_time="2026-11-24T08:30:00Z", **options)
     assert ready.report_id and len(journal.archived) == 1
     assert all(row["snapshot_id"] for row in journal.archived[ready.report_id]["rows"])
     journal.observations = pd.DataFrame([observation()])
-    partial = archive_saved_close_report(journal, reference_time="2026-11-24T05:00:00Z", **options)
+    partial = archive_saved_close_report(journal, reference_time="2026-11-24T12:30:00Z", **options)
     assert partial.report_id and partial.report_id != ready.report_id
     if not stock_only:
         assert partial.authorized and partial.eligible_count == 1

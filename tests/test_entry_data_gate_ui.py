@@ -58,6 +58,98 @@ render_automatic_review_status(review, compatible=True, now=now)
     assert "Precios validados (fecha/unidades): 2" in text
     assert "Análisis completos: 1" in text
     assert "Análisis parciales: 1" in text
+    assert "Sin análisis por incidencia: 1" in text
+    assert "Pendientes: 0" in text
+    assert "Revisión terminada con incidencias" in text
+    assert any("faltan análisis completos" in item.value for item in page.warning)
+    assert any(button.label == "Reintentar solo las incidencias" for button in page.button)
+
+
+def test_radar_progress_separates_favorites_holdings_and_pending_from_grouped_incidents():
+    page = AppTest.from_string('''
+from datetime import datetime, timezone
+from app import render_automatic_review_status
+from src.radar_review import RadarReview, RadarOutcome
+now = datetime(2026, 11, 21, 13, tzinfo=timezone.utc)
+date = "2026-11-20"
+outcomes = {
+    "GOOD": RadarOutcome("complete", "complete", date, "a" * 64, price_verified=True),
+    "PART": RadarOutcome("partial", "partial", date, "b" * 64, "fundamentals_incomplete", True),
+    "SAVE": RadarOutcome("not_saved", price_date=date, price_verified=True, diagnostic_code="storage_failed"),
+    "MISS1": RadarOutcome("no_data", diagnostic_code="provider_timeout"),
+    "MISS2": RadarOutcome("no_data", diagnostic_code="provider_timeout"),
+    "ADJ": RadarOutcome("no_data", diagnostic_code="adjustment_unverified"),
+    "FX": RadarOutcome("no_data", diagnostic_code="currency_unverified"),
+    "MKT": RadarOutcome("no_data", diagnostic_code="unsupported_market"),
+}
+favorites = [*outcomes, "WAIT"]
+outcomes["HELD"] = outcomes["GOOD"]
+review = RadarReview.start([*favorites, "HELD"], "a" * 64, now, outcomes=outcomes)
+render_automatic_review_status(review, compatible=True, working=True, now=now,
+                               favorite_tickers=frozenset(favorites))
+''', default_timeout=20).run()
+    assert not page.exception
+    favorites, extra = [item.value for item in page.markdown[:2]]
+    assert "Favoritas: 9" in favorites and "Precios validados (fecha/unidades): 3" in favorites
+    assert "Análisis completos: 1" in favorites and "Análisis parciales: 1" in favorites
+    assert "Sin análisis por incidencia: 6" in favorites and "Pendientes: 1" in favorites
+    assert "Posiciones de cartera fuera de favoritas: 1" in extra
+    assert "Análisis completos: 1" in extra and "Pendientes: 0" in extra
+    details = " ".join(item.value for item in page.expander[0].markdown)
+    assert "Pendientes de procesar (1)" in details and "WAIT" in details
+    assert "MISS1, MISS2" in details and details.count("El proveedor agotó") == 1
+    assert details.index("El proveedor agotó") < details.index("MISS1, MISS2")
+    for reason in ("ajustes del histórico", "moneda", "mercado", "fundamentales", "guardado"):
+        assert reason in details
+    assert len(page.get("progress")) == 1
+
+
+def test_prices_only_never_implies_analysis_and_counts_failed_storage_as_incident():
+    page = AppTest.from_string('''
+from datetime import datetime, timezone
+from app import render_automatic_review_status
+from src.radar_review import RadarReview, RadarOutcome
+now = datetime(2026, 11, 21, 13, tzinfo=timezone.utc)
+date = "2026-11-20"
+review = RadarReview.start(["GOOD", "FAIL"], "a" * 64, now, mode="prices",
+    sessions={"GOOD": date, "FAIL": date}, outcomes={
+        "GOOD": RadarOutcome("price_only", price_date=date, price_verified=True),
+        "FAIL": RadarOutcome("not_saved", price_date=date, price_verified=True, diagnostic_code="storage_failed"),
+    })
+render_automatic_review_status(review, compatible=True, now=now, favorite_tickers=frozenset(review.tickers))
+''', default_timeout=20).run()
+    assert not page.exception
+    text = " ".join(item.value for item in [*page.markdown, *page.caption])
+    assert "Precios validados (fecha/unidades): 2" in text
+    assert "Precios guardados: 1" in text and "Sin guardar por incidencia: 1" in text
+    assert "Análisis completos" not in text and "no se han recalculado" in text
+    assert "Revisión terminada con incidencias" in text
+
+
+def test_arena_report_waiting_for_its_morning_is_neither_a_failure_nor_a_delivery():
+    page = AppTest.from_string('''
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest.mock import patch
+import app
+from src.radar_review import RadarReview, RadarOutcome
+from src.saved_close_report import SavedCloseReportResult
+now = datetime(2026, 11, 21, 7, tzinfo=timezone.utc)
+journal = SimpleNamespace(owner="test")
+review = RadarReview.start(["ONLY"], "a" * 64, now, outcomes={
+    "ONLY": RadarOutcome("complete", "complete", "2026-11-20", "a" * 64, price_verified=True),
+})
+pending = SavedCloseReportResult(status="pending_review", session="2026-11-20")
+with patch.object(app, "archive_saved_close_report", return_value=pending) as archive:
+    app._archive_completed_radar_report(journal, review)
+    app._render_radar_report_status(journal, review, compatible=True)
+    archive.assert_called_once()
+    assert archive.call_args.kwargs["defer_incomplete"] is True
+''', default_timeout=20).run()
+    assert not page.exception and not page.warning and not page.success
+    assert "hora de preparación" in page.info[0].value
+    assert "No se confirma ningún envío" in page.info[0].value
+    assert not page.get("link_button")
 
 
 def test_partial_refresh_counts_only_the_exact_confirmed_reading():

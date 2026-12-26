@@ -119,8 +119,11 @@ def test_manual_dispatch_does_not_backdate_or_bypass_runner_claim(monkeypatch):
 def test_workflow_preserves_daily_schedule_and_adds_bounded_recovery():
     from pathlib import Path
     workflow = (Path(__file__).parents[1] / ".github/workflows/daily-alerts.yml").read_text()
-    assert 'cron: "0 23 * * 1-5"' in workflow
-    assert 'cron: "17 1 * * 2-6"' in workflow
-    assert workflow.count('timezone: "Europe/Madrid"') == 4
-    assert 'cron: "53 22 * * 1-5"' in workflow
+    assert 'cron: "0 9 * * 2-6"' in workflow
+    assert 'cron: "15 10,12 * * 2-6"' in workflow
+    assert 'cron: "30 13 * * 2-6"' in workflow
+    assert workflow.count('timezone: "Europe/Madrid"') == 3
+    radar = (Path(__file__).parents[1] / ".github/workflows/radar-close-cycle.yml").read_text()
+    assert 'cron: "30 22 * * 1-5"' in radar
+    assert 'cron: "30 8 * * 1-6"' in radar
     assert "cancel-in-progress: false" in workflow

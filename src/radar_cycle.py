@@ -1,7 +1,7 @@
 """Durable closing work shared by Streamlit and the scheduled worker."""
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
@@ -28,8 +28,8 @@ from src.signal_engine import evaluate_latest_signal
 from src.supabase_journal import JournalStorageError
 
 DEFAULT_HISTORY_DAYS = 365 * 5
-# GitHub can bunch two scheduled runs into the same hour. Do not lose the
-# second collection opportunity, but never retry inside a sweep or on a rerun.
+# A scheduled turn can recover older failures while finishing the first pass.
+# Measure from each committed failure, not the start of the entire universe.
 RECOVERY_DELAY = timedelta(minutes=15)
 RECOVERY_CODES = frozenset({
     "no_data", "stale_close", "currency_unverified", "provider_timeout", "provider_busy",
@@ -89,13 +89,21 @@ def new_cycle(journal, review, universe, *, now, strategy, history_days, auto_ad
     sessions = published_sessions(tickers, now)
     context = radar_context(strategy, history_days, auto_adjust, mode)
     synchronized = review and review.sessions == sessions and review.context == context
-    if synchronized and (review.pending or not (refresh or retry_codes)):
+    if synchronized and not retry_codes and (review.pending or not refresh):
         return review
-    prior = dict(review.outcomes) if review and review.sessions and review.context == context else {}
-    kept = {ticker: result for ticker, result in prior.items()
-            if not refresh and ticker in sessions and review.sessions[ticker] == sessions[ticker]}
+    kept, failed_at = {}, {}
+    if not refresh and review and review.sessions and review.context == context:
+        unchanged = {t for t in tickers if t in review.sessions and review.sessions[t] == sessions[t]}
+        kept = {t: result for t, result in review.outcomes.items() if t in unchanged}
+        failed_at = {t: stamp for t, stamp in review.failed_at.items() if t in unchanged}
+        # Older v1 checkpoints only knew the run's start. Preserve that
+        # approximation across venue changes until the symbol is attempted.
+        for ticker in review.retryable:
+            if ticker in unchanged:
+                failed_at.setdefault(ticker, review.started_at)
     retries = {ticker for ticker, result in kept.items()
-               if result.status not in {"complete", "price_only"} and result.diagnostic_code in retry_codes}
+               if ticker in failed_at and result.diagnostic_code in retry_codes
+               and now - failed_at[ticker] >= RECOVERY_DELAY}
     partial = [t for t in retries if kept[t].diagnostic_code == "fundamentals_incomplete"]
     if partial:
         # A retry for an unrelated price resets review.started_at. Only the
@@ -114,16 +122,21 @@ def new_cycle(journal, review, universe, *, now, strategy, history_days, auto_ad
             # Missing cache evidence must not prevent price recovery. The
             # input reader validates every response again before analysis.
             pass
-    if retries:
-        # A bad series from an earlier venue must not consume the time budget
-        # before new closes get their first attempt. Persist that order on resume.
-        tickers.sort(key=retries.__contains__)
-        for ticker in retries:
-            del kept[ticker]
-    if synchronized and set(kept) == set(prior):
+    if synchronized and not refresh and not retries:
         return review
-    candidate = RadarReview.start(tickers, context, now, revision=review.revision + 1 if review else 1,
-        mode=mode, sessions=sessions, outcomes=kept)
+    for ticker in retries:
+        del kept[ticker]
+    # First attempts precede all retries, including ones queued by a previous
+    # worker. Oldest failures first prevents an always-failing head starving
+    # the tail when the next turn is also limited to a single batch.
+    tickers.sort(key=lambda t: (t in failed_at, failed_at.get(t)))
+    if synchronized and review.pending:
+        # Keep the identity targeted by the browser's pause button.
+        candidate = replace(review, revision=review.revision + 1, worker=None, lease_until=None,
+                            tickers=tuple(tickers), outcomes=kept, failed_at=failed_at)
+    else:
+        candidate = RadarReview.start(tickers, context, now, revision=review.revision + 1 if review else 1,
+            mode=mode, sessions=sessions, outcomes=kept, failed_at=failed_at)
     save_checkpoint(journal, candidate)
     return candidate
 
@@ -204,7 +217,7 @@ def run_close_batch(journal, review, reader, *, strategy, worker=None, now=None,
                 stage(ticker, "Calculando el análisis del cierre")
                 outcomes[ticker] = _analyze_and_save(journal, ticker, frame, info, reader.references,
                     strategy, positions, held, session, observed.diagnostics.get(ticker), history.get(ticker))
-        checkpoint = claimed.release({ticker: outcomes[ticker] for ticker in symbols})
+        checkpoint = claimed.release({ticker: outcomes[ticker] for ticker in symbols}, now=clock())
         save_checkpoint(journal, checkpoint)
         committed = True
         return checkpoint, observed
@@ -305,26 +318,26 @@ def scheduled_cycle(journal, *, now=None, max_batches=32, time_budget=900,
     if (review and review.pending and review.context != context
             and instant - review.started_at < timedelta(minutes=45)):
         return review
-    retry_codes = frozenset()
-    if review and not review.pending and instant - review.started_at >= RECOVERY_DELAY:
-        retry_codes = RECOVERY_CODES
-    review = new_cycle(journal, review, tickers, now=instant, strategy=strategy,
-        history_days=DEFAULT_HISTORY_DAYS, auto_adjust=True, retry_codes=retry_codes)
-    if not review or not review.pending or monotonic() >= deadline:
-        return review
-    reader = reader_factory(journal, now=review.started_at, history_days=DEFAULT_HISTORY_DAYS, auto_adjust=True)
-    portfolio = portfolio_context(journal)
-    for _ in range(max_batches):
-        if not review.pending or monotonic() >= deadline:
-            break
-        try:
+    # Build one bounded queue per invocation, even if a previous worker left
+    # it half full. A newly failed symbol cannot re-enter this same turn.
+    try:
+        retry_codes = RECOVERY_CODES if max_batches > 0 and monotonic() < deadline else ()
+        review = new_cycle(journal, review, tickers, now=instant, strategy=strategy,
+            history_days=DEFAULT_HISTORY_DAYS, auto_adjust=True, retry_codes=retry_codes)
+        if not review or review.paused or not review.pending or max_batches <= 0 or monotonic() >= deadline:
+            return review
+        reader = reader_factory(journal, now=review.started_at, history_days=DEFAULT_HISTORY_DAYS, auto_adjust=True)
+        portfolio = portfolio_context(journal)
+        for _ in range(max_batches):
+            if not review.pending or monotonic() >= deadline:
+                break
             review, _ = run_close_batch(journal, review, reader, strategy=strategy,
                                         now=clock, portfolio=portfolio)
-        except JournalStorageError:
-            concurrent = RadarReview.from_checkpoint(journal.get_radar_review_checkpoint())
-            if concurrent and concurrent.revision > review.revision:
-                # Another worker has progressed or our unfinished lease was
-                # released. Neither case warrants repeating a confirmed block.
-                return concurrent
-            raise
+    except JournalStorageError:
+        concurrent = RadarReview.from_checkpoint(journal.get_radar_review_checkpoint())
+        if concurrent and (not review or concurrent.revision > review.revision):
+            # A pause or another worker may win even the initial requeue CAS.
+            # Never repeat a block from our now-stale copy of the queue.
+            return concurrent
+        raise
     return review

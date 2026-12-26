@@ -471,6 +471,68 @@ def _final_yahoo_bar(symbol, frame, timestamps, metadata, closes, adjusted):
             and adjusted[-1] > 0)
 
 
+def _radar_chart_adjustments(timestamps, quotes, adjusted):
+    """Validate Chart's parallel arrays before pandas can coerce their types."""
+    def numeric_vector(values):
+        return (isinstance(values, list) and len(values) == len(timestamps)
+                and all(v is None or (type(v) in (float, int) and math.isfinite(v)) for v in values))
+
+    if (not isinstance(timestamps, list)
+            or any(type(t) not in (float, int) or not math.isfinite(t) for t in timestamps)
+            or any(a >= b for a, b in zip(timestamps, timestamps[1:]))):
+        raise DataDownloadError("Invalid daily dates", code="invalid_date_labels")
+    if (not isinstance(quotes, list) or len(quotes) != 1 or not isinstance(quotes[0], dict)
+            or not all(numeric_vector(quotes[0].get(key)) for key in REQUIRED_COLUMNS)):
+        raise DataDownloadError("Malformed daily quotes", code="invalid_ohlc")
+    if adjusted is not None and (not isinstance(adjusted, list) or len(adjusted) > 1
+                                 or (adjusted and not isinstance(adjusted[0], dict))):
+        raise DataDownloadError("Ambiguous daily adjustments", code="adjustment_unverified")
+    values = adjusted[0].get("adjclose") if adjusted else None
+    # An absent vector contains no evidence; a partially populated vector
+    # of the wrong length cannot be aligned to dates safely.
+    if values is None or values == []:
+        return [None] * len(timestamps)
+    if not numeric_vector(values):
+        raise DataDownloadError("Conflicting daily adjustments", code="adjustment_unverified")
+    return values
+
+
+@dataclass
+class _ChartAdjustmentCheck:
+    """Evidence from one Chart request; never part of a result or cache."""
+
+    history: pd.DataFrame | None = None
+    currency: str = ""
+    conflict: bool = False
+
+    def observe(self, frame, adjusted, currency):
+        # A null is absence, not permission to override an impossible quote.
+        # Inspect raw prices before multiplying by NaN would hide conflicts.
+        bars = frame.assign(AdjClose=adjusted).astype(float)
+        if self.history is None:
+            prices = bars[["Open", "High", "Low", "Close"]]
+            if ((prices <= 0).any().any() or (bars.Volume < 0).any() or (bars.AdjClose <= 0).any()
+                    or (bars.High < prices.max(axis=1)).any()
+                    or (bars.Low > prices.min(axis=1)).any()):
+                # Only the completed-session validator knows if this row is
+                # still provisional. Block retries, not that validation.
+                self.conflict = True
+                return
+            self.history = bars
+            self.currency = currency
+            return
+
+        # Never synthesize a candle. The second response must cover every
+        # original date and agree on every already supplied value and unit.
+        if self.currency != currency:
+            raise DataDownloadError("Conflicting quote units", code="currency_mismatch")
+        if not self.history.index.isin(bars.index).all():
+            raise DataDownloadError("Truncated daily history", code="adjustment_unverified")
+        current = bars.loc[self.history.index]
+        if (self.history.notna() & self.history.ne(current)).any().any():
+            raise DataDownloadError("Conflicting daily history", code="adjustment_unverified")
+
+
 def _download_yahoo_chart_prices(
     symbol: str,
     start_ts: pd.Timestamp,
@@ -479,6 +541,7 @@ def _download_yahoo_chart_prices(
     auto_adjust: bool,
     defer_invalid_adjustments: bool = False,
     backup: bool = False,
+    adjustment_check: _ChartAdjustmentCheck | None = None,
 ) -> pd.DataFrame:
     """Consulta el endpoint de gráficos de Yahoo sin depender de cookies.
 
@@ -490,6 +553,10 @@ def _download_yahoo_chart_prices(
 
     start_utc = start_ts.tz_localize("UTC")
     end_utc = (end_ts + timedelta(days=1)).tz_localize("UTC")
+    expanded = backup and adjustment_check is not None and adjustment_check.history is not None
+    if expanded:
+        # Ask for a different full window, retaining the original end cutoff.
+        start_utc -= timedelta(days=7)
     try:
         response = requests.get(
             (YAHOO_CHART_BACKUP if backup else YAHOO_CHART_URL).format(symbol=quote(symbol, safe="")),
@@ -510,6 +577,8 @@ def _download_yahoo_chart_prices(
         if not isinstance(result, list) or not result:
             description = ((chart or {}).get("error") or {}).get("description")
             raise ValueError(description or "respuesta sin series de precios")
+        if adjustment_check is not None and len(result) != 1:
+            raise DataDownloadError("Ambiguous daily series", code="instrument_mismatch")
         series = result[0]
         metadata = series.get("meta") if isinstance(series.get("meta"), dict) else {}
         timestamps = series.get("timestamp") or []
@@ -517,6 +586,11 @@ def _download_yahoo_chart_prices(
         quotes = indicators.get("quote") or []
         if not timestamps or not quotes:
             raise ValueError("respuesta sin sesiones de mercado")
+        adjusted = indicators.get("adjclose")
+        if adjustment_check is not None:
+            adjusted_values = _radar_chart_adjustments(timestamps, quotes, adjusted)
+        else:
+            adjusted_values = adjusted[0].get("adjclose") if adjusted else None
         quote_values = quotes[0]
         frame = pd.DataFrame(
             {
@@ -529,14 +603,22 @@ def _download_yahoo_chart_prices(
             }
         ).set_index("Date")
 
-        adjusted = indicators.get("adjclose") or []
-        adjusted_values = adjusted[0].get("adjclose") if adjusted else None
         if not frame.index.is_unique:
             if not _final_yahoo_bar(symbol, frame, timestamps, metadata, quote_values.get("close"), adjusted_values):
                 raise DataDownloadError("Conflicting daily sessions", code="invalid_date_labels")
             frame = frame.iloc[~frame.index.duplicated(keep="last")].copy()
             adjusted_values = adjusted_values[:-2] + adjusted_values[-1:]
             frame.attrs["confirmed_final_bar"] = frame.index[-1].date().isoformat()
+        currency = str(metadata.get("currency") or "").strip()
+        if adjustment_check is not None:
+            # Compare the same requested window, by local exchange dates.
+            selected = (frame.index >= start_ts) & (frame.index <= end_ts)
+            if not selected.all():
+                frame = frame.loc[selected].copy()
+                adjusted_values = [value for value, keep in zip(adjusted_values, selected) if keep]
+            incomplete = any(v is None or v <= 0 for v in adjusted_values) or frame.Close.isna().any()
+            if expanded or (not backup and incomplete):
+                adjustment_check.observe(frame, adjusted_values, currency)
         prices = ["Open", "High", "Low", "Close"]
         missing = frame[prices].isna().all(axis=1)
         if missing.any():
@@ -557,7 +639,7 @@ def _download_yahoo_chart_prices(
             for column in prices:
                 frame[column] = pd.to_numeric(frame[column], errors="coerce") * ratio
         frame.attrs["provider"] = "Yahoo Finance (conexión directa)"
-        frame.attrs["quote_currency"] = str(metadata.get("currency") or "").strip()
+        frame.attrs["quote_currency"] = currency
         frame.attrs.update(auto_adjust=bool(auto_adjust), adjustment_status="provider_confirmed",
                            daily_session_contract="yahoo_daily_exchange_timezone_v1",
                            exchange_timezone=str(metadata["exchangeTimezoneName"]))
@@ -610,11 +692,13 @@ def download_prices(
         return frame
 
     attempts = []
+    adjustment_check = (_ChartAdjustmentCheck()
+                        if require_chart_metadata and auto_adjust and validator is not None else None)
     sources = (
         ("Yahoo Finance", primary),
         ("Yahoo Finance (conexión directa)", lambda: _download_yahoo_chart_prices(
             symbol, start_ts, end_ts, auto_adjust=auto_adjust,
-            defer_invalid_adjustments=validator is not None)),
+            defer_invalid_adjustments=validator is not None, adjustment_check=adjustment_check)),
         ("Stooq", lambda: _download_stooq_prices(symbol, start_ts, end_ts)),
     )
     if require_chart_metadata:
@@ -623,7 +707,8 @@ def download_prices(
         # Never let those fallbacks mask the reason for a failed chart.
         sources = (sources[1], ("Yahoo Finance (serie alternativa)", lambda:
             _download_yahoo_chart_prices(symbol, start_ts, end_ts, auto_adjust=auto_adjust,
-                defer_invalid_adjustments=validator is not None, backup=True)))
+                defer_invalid_adjustments=validator is not None, backup=True,
+                adjustment_check=adjustment_check)))
     elif prefer_metadata:
         # Strict review consumers need currency and timezone as well as OHLC.
         # The chart response carries all three, avoiding a predictable extra
@@ -675,10 +760,15 @@ def download_prices(
             if require_chart_metadata:
                 # Retry transient failures only. Do not retry rate limits,
                 # conflicting identities or known invalid historical bars.
-                status = getattr(getattr(exc.__cause__, "response", None), "status_code", None)
-                if (status in (401, 403, 429) or code not in
-                        {"download_unavailable", "provider_unavailable", "no_data",
-                         "missing_completed_close", "stale_close"}):
+                if any(getattr(getattr(error, "response", None), "status_code", None) in (401, 403, 429)
+                       for error in (exc, exc.__cause__)):
+                    break
+                if adjustment_check is not None and adjustment_check.conflict:
+                    break
+                gap = (code == "adjustment_unverified" and adjustment_check is not None
+                       and adjustment_check.history is not None)
+                if not gap and code not in {"download_unavailable", "provider_unavailable",
+                                             "no_data", "missing_completed_close", "stale_close"}:
                     break
     codes = {item["code"] for item in attempts}
     code = next((value for value in (

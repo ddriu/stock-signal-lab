@@ -11,7 +11,7 @@ import sys
 from threading import RLock
 
 RUNTIME_COMPAT_VERSION = "arena-universe-runtime-v3"
-RADAR_CLOSE_RUNTIME_VERSION = "radar-recovery-runtime-v3"
+RADAR_CLOSE_RUNTIME_VERSION = "radar-recovery-runtime-v4"
 JOURNAL_RESOURCE_VERSION = "radar-close-storage-v1"
 
 # Keep one lock for concurrent app reruns, including when this module itself
@@ -26,7 +26,7 @@ ANALYSIS_MODULE_ORDER = (
     "src.portfolio_rotation", "src.arena_data_quality",
     "src.arena_universe_policy", "src.arena_universe", "src.daily_digest", "src.saved_close_report",
     "src.daily_digest_ui", "src.analysis_snapshots", "src.alert_runner",
-    "src.hourly_market_refresh", "src.radar_inputs", "src.radar_analysis", "src.radar_cycle",
+    "src.hourly_market_refresh", "src.radar_review", "src.radar_inputs", "src.radar_analysis", "src.radar_cycle",
 )
 _VERSIONS = {
     "src.instruments": ("COMPANY_NAMES_VERSION", "company-names-v1"),
@@ -62,10 +62,10 @@ _KEYWORD_CONTRACTS = (
 )
 _FUNCTIONS = {
     "src.portfolio_snapshot": ("read_portfolio_scope",),
-    "src.data_loader": ("fundamental_symbol_matches",),
+    "src.data_loader": ("fundamental_symbol_matches", "_radar_chart_adjustments"),
     "src.instruments": ("resolve_company_name", "is_isin_identifier"),
     "src.arena_data_quality": ("build_arena_quality_manifest", "arena_report_authorized"),
-    "src.saved_close_report": ("archive_saved_close_report",),
+    "src.saved_close_report": ("archive_saved_close_report", "_pinned_arena_close"),
     "src.arena_universe_policy": ("normalize_arena_universe_policy",),
     "src.arena_universe": ("resolve_arena_universe", "read_arena_universe_policy"),
     "src.daily_digest": ("daily_score_reading", "daily_score_coverage", "daily_score_sort_key", "daily_score_overview"),
@@ -204,7 +204,8 @@ def prepare_radar_runtime() -> tuple[str, ...]:
         ))
         repair("src.radar_review", lambda m: not callable(
             getattr(getattr(m, "RadarReview", None), "pause", None)
-        ))
+        ) or not _takes_keyword(getattr(getattr(m, "RadarReview", None), "release", None), "now"))
+        repair("src.radar_cycle", lambda m: "src.radar_review" in refreshed)
         repair("src.hourly_market_schedule", lambda m: (
             getattr(m, "RADAR_CLOSE_CONTRACT_VERSION", "") != "radar-close-v1"
             or getattr(m, "PUBLICATION_GAP_CONTRACT_VERSION", "") != "publication-gap-v1"

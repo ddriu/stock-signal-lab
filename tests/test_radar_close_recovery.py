@@ -11,13 +11,14 @@ from config import StrategyConfig
 from scripts import recover_radar_before_report as job
 from src.alerts import AlertPreferences
 from src.data_loader import FUNDAMENTAL_SNAPSHOT_VERSION
-from src.hourly_market_schedule import _calendar
+from src.hourly_market_schedule import DailyPriceValidationError, _calendar
 from src.journal import TradingJournal
 from src.market_cache import MarketCacheStore
-from src.radar_cycle import DEFAULT_HISTORY_DAYS, radar_context, save_checkpoint, scheduled_cycle
-from src.radar_inputs import RadarInputReader, RadarInputs, published_sessions
+from src.radar_cycle import DEFAULT_HISTORY_DAYS, pause_cycle, radar_context, save_checkpoint, scheduled_cycle
+from src.radar_inputs import RadarInputReader, RadarInputs, _checked, published_sessions
 from src.radar_review import BATCH_SIZE, RadarOutcome, RadarReview
 from src.saved_close_report import archive_saved_close_report
+from src.supabase_journal import SupabaseTradingJournal
 
 
 NIGHT = datetime(2026, 12, 22, 2, 3, tzinfo=timezone.utc)
@@ -164,3 +165,122 @@ def test_complete_fundamentals_arriving_during_partial_wait_reopen_analysis(tmp_
     calls = []
     scheduled_cycle(journal, now=lambda: now, reader_factory=_failed_provider(calls))
     assert calls == ["PART"]
+
+
+def test_each_failed_block_waits_from_its_own_commit_and_runs_only_once(tmp_path, monkeypatch):
+    path = tmp_path / "per-symbol.sqlite"
+    symbols = [f"Q{i}" for i in range(BATCH_SIZE + 1)]
+    monkeypatch.setattr("src.radar_cycle.market_universe", lambda *a, **k: symbols)
+    calls = []
+
+    def turn(start, elapsed=0, **kwargs):
+        clock = NIGHT + timedelta(minutes=start)
+        def read(tickers, progress):
+            nonlocal clock
+            calls.append(tuple(tickers))
+            clock += timedelta(minutes=elapsed)
+            return RadarInputs(diagnostics=dict.fromkeys(tickers, "provider_timeout"))
+
+        reader = SimpleNamespace(read_prices=read, read_analysis_inputs=lambda *a: None)
+        return scheduled_cycle(TradingJournal(path, owner="qa"), now=lambda: clock,
+                               reader_factory=lambda *a, **k: reader, **kwargs)
+
+    head, tail = tuple(symbols[:-1]), (symbols[-1],)
+    first = turn(0, elapsed=4, max_batches=1)
+    assert first.pending == tail
+    done = turn(16)
+    assert not done.pending and calls == [head, tail]
+    assert turn(18) == done
+    # Even if the provider is slow, do not loop through the same failures.
+    turn(19, elapsed=16)
+    assert calls == [head, tail, head]
+    turn(35)
+    assert calls == [head, tail, head, tail]
+
+
+def test_old_failure_clock_survives_another_venues_roll_before_it_is_due(tmp_path):
+    journal = TradingJournal(tmp_path / "legacy.sqlite", owner="qa")
+    initial = datetime(2026, 12, 21, 21, 15, tzinfo=timezone.utc)
+    legacy = _seed(journal, initial, {"LATE.L": "provider_timeout"}, ["GOOD.MC", "US"])
+    assert "failed_at" not in journal.get_radar_review_checkpoint()
+    calls = []
+    for minutes in (6, 14, 15):
+        review = scheduled_cycle(journal, now=lambda: initial + timedelta(minutes=minutes),
+                                 reader_factory=_failed_provider(calls))
+        assert calls == (["US"] if minutes < 15 else ["US", "LATE.L"])
+        assert review.outcomes["GOOD.MC"] == legacy.outcomes["GOOD.MC"]
+    assert review.failed_at["US"] == initial + timedelta(minutes=6)
+
+
+def test_oldest_queued_retries_do_not_starve_when_every_turn_is_short(tmp_path, monkeypatch):
+    journal = TradingJournal(tmp_path / "fair.sqlite", owner="qa")
+    symbols = [f"Q{i}" for i in range(2 * BATCH_SIZE + 1)]
+    _seed(journal, NIGHT, dict.fromkeys(symbols, "invalid_ohlc"), ["GOOD"])
+    monkeypatch.setattr("src.radar_cycle.market_universe", lambda *a, **k: [*symbols, "GOOD"])
+    calls = []
+    for minutes in (15, 30, 45):
+        scheduled_cycle(journal, now=lambda: NIGHT + timedelta(minutes=minutes),
+                        reader_factory=_failed_provider(calls), max_batches=1)
+    assert calls == [*symbols, *symbols[:BATCH_SIZE - 1]]
+
+
+def test_requeue_honors_leases_budget_and_a_concurrent_pause(tmp_path, monkeypatch):
+    path = tmp_path / "race.sqlite"
+    journal = TradingJournal(path, owner="qa")
+    symbols = [f"Q{i}" for i in range(BATCH_SIZE + 1)]
+    monkeypatch.setattr("src.radar_cycle.market_universe", lambda *a, **k: symbols)
+    calls = []
+    now = NIGHT
+    def run(**kwargs):
+        return scheduled_cycle(journal, now=lambda: now, reader_factory=_failed_provider(calls), **kwargs)
+
+    first = run(max_batches=1)
+    now += timedelta(minutes=15)
+    assert run(time_budget=0) == first
+    busy = first.claim("a" * 32, now)
+    save_checkpoint(journal, busy)
+    assert run() == busy
+    now += timedelta(minutes=6)
+    save = journal.save_radar_review_checkpoint
+    def pause_before_write(payload, **kwargs):
+        assert payload["run_id"] == first.run_id
+        pause_cycle(TradingJournal(path, owner="qa"), first.run_id, now)
+        return save(payload, **kwargs)
+
+    monkeypatch.setattr(journal, "save_radar_review_checkpoint", pause_before_write)
+    paused = run()
+    assert paused.paused and paused.outcomes == first.outcomes and paused.pending == first.pending
+    assert run() == paused and calls == symbols[:BATCH_SIZE]
+
+
+def test_failure_clocks_roundtrip_through_bounded_supabase_payload(monkeypatch):
+    journal = SupabaseTradingJournal("https://example.test", "sb_secret_synthetic", "qa")
+    rows = []
+    def request(method, **kwargs):
+        if method == "POST":
+            payload = kwargs["json"]["p_checkpoint"]
+            rows.append({"owner": "qa", "revision": 1, "checkpoint": payload})
+            return SimpleNamespace(json=lambda: True)
+        return SimpleNamespace(json=lambda: rows)
+
+    monkeypatch.setattr(journal, "_request", request)
+    symbols = [f"QA{index:04d}.MC" for index in range(1000)]
+    outcome = RadarOutcome("no_data", diagnostic_code="unverified_session_labels")
+    review = RadarReview.start(symbols, "a" * 64, NIGHT, sessions=dict.fromkeys(symbols, "2026-12-21"),
+        outcomes=dict.fromkeys(symbols, outcome), failed_at=dict.fromkeys(symbols, NIGHT.replace(microsecond=1)))
+    save_checkpoint(journal, review)
+    payload = journal.get_radar_review_checkpoint()
+    assert RadarReview.from_checkpoint(payload) == review
+    for malformed in ({"OTHER": NIGHT.isoformat()}, {symbols[0]: "2026-12-22"}):
+        with pytest.raises(ValueError):
+            RadarReview.from_checkpoint({**payload, "failed_at": malformed})
+
+
+def test_currency_conflict_precedes_historical_adjustment_gap():
+    frame = pd.DataFrame({"open": [1.], "high": [1.], "low": [1.], "close": [1.], "volume": [1.]},
+                         index=pd.to_datetime(["2026-12-21"]))
+    frame.attrs.update(auto_adjust=True, quote_currency="GBp", invalid_adjusted_sessions=["2026-12-21"])
+    for prior, expected in (("USD", "currency_mismatch"), ("GBP", "adjustment_unverified")):
+        with pytest.raises(DailyPriceValidationError) as failed:
+            _checked("Q.L", frame, NIGHT, True, prior)
+        assert failed.value.code == expected

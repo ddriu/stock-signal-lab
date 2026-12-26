@@ -434,11 +434,12 @@ esa temporada en dos bots validados: cualquier comparación adicional necesitar�
 registradas antes de observar resultados e historial suficiente. No se selecciona un
 ganador retrospectivamente ni se rellenan rentabilidades inexistentes.
 
-El workflow `.github/workflows/daily-alerts.yml` comprueba el cierre a las 22:53 y
-23:00 de Madrid de lunes a viernes, tras la recogida automática y en recuperaciones
-a las 01:17, 07:49 y 10:49 de martes a sábado. Si aún faltan análisis, se da al
-Radar hasta ocho horas desde el cierre oficial de Nueva York para completarlos.
-Después se admite cobertura parcial con evidencia válida y reserva por sesión.
+El workflow `.github/workflows/daily-alerts.yml` prepara Stock desde las 09:00
+de Madrid del día siguiente al cierre de Nueva York (incluido el sábado).
+Arena prepara decisiones desde las 09:15 del día de la siguiente apertura
+y puede reservar su correo desde las 09:30. Cada canal comprueba su propia
+cobertura del 95 %; desde las 13:30 admite un resumen parcial con evidencia
+válida, sin relajar los controles ni reutilizar una reserva de envío.
 También puede iniciarse manualmente. Véanse los límites de
 entrega en `docs/daily_score_digest.md`. Necesita cuatro secretos de GitHub:
 `SUPABASE_URL`, `SUPABASE_SECRET_KEY`, `EMAIL_SMTP_USERNAME` y

@@ -27,14 +27,14 @@ def mail_case(monkeypatch):
     monkeypatch.setenv("GITHUB_REPOSITORY_OWNER", "ddriu")
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     state = SimpleNamespace(
-        now=datetime(2026, 11, 13, 2, 27, tzinfo=timezone.utc),
+        now=datetime(2026, 11, 13, 8, 30, tzinfo=timezone.utc),
         report={"as_of": REPORT_DAY.isoformat(), "report_id": "a" * 64},
         posts=[], messages=[], journal_owners=[],
         report_verified=True,
         config=EmailConfig(host="smtp.example.invalid", port=465, username="synthetic",
             password="private-password", sender_email="sender@example.invalid"),
         receipt=EmailDeliveryReceipt(status="smtp_accepted", smtp_code=250,
-            accepted_at="2026-11-13T02:27:00+00:00", receipt_hash="b" * 64,
+            accepted_at="2026-11-13T08:30:00+00:00", receipt_hash="b" * 64,
             message_hash="c" * 64),
     )
 
@@ -67,6 +67,7 @@ def mail_case(monkeypatch):
                 "cost_basis": 98.0, "entry_price": 49.0,
                 "value": 100.0, "valuation_date": REPORT_DAY.isoformat()}],
             "plan": {"orders": []}}]}
+    state.plan = response({"status": "planned"})
     state.prepare = response({"status": "ready", "delivery_id": "d" * 64,
         "digest": state.digest})
     state.confirm = response({"status": "accepted"})
@@ -77,7 +78,7 @@ def mail_case(monkeypatch):
             return state.credentials
         assert url == arena_mail.ARENA + "/api/arena/daily-mail"
         action = kwargs["json"]["action"]
-        assert action in {"prepare", "confirm"}
+        assert action in {"plan", "prepare", "confirm"}
         return getattr(state, action)
 
     def sender(*args, **kwargs):
@@ -118,6 +119,32 @@ def test_mail_window_requires_report_close_and_precedes_next_open(mail_case, clo
     mail_case.now = datetime.fromisoformat(clock)
     arena_mail.send_arena_digest(expected_session=REPORT_DAY)
     assert mail_case.posts == mail_case.messages == []
+
+
+def test_legacy_partial_baseline_waits_before_credentials_even_if_worker_is_old(mail_case):
+    mail_case.report.update(arena_quality={"required_count": 71, "eligible_tickers": []},
+                            arena_universe={"pending_count": 67}, rows=[])
+    assert arena_mail.send_arena_digest(expected_session=REPORT_DAY) == "pending_coverage"
+    assert not mail_case.posts and not mail_case.messages
+    mail_case.now = datetime(2026, 11, 13, 12, 30, tzinfo=timezone.utc)
+    assert arena_mail.send_arena_digest(expected_session=REPORT_DAY) == "sent"
+    assert len(mail_case.messages) == 1
+
+
+def test_plan_only_does_not_load_smtp_or_confirm_before_mail_window(mail_case, monkeypatch):
+    with monkeypatch.context() as patch:
+        patch.setattr(arena_mail, "load_email_config", lambda: pytest.fail("SMTP before 09:30"))
+        mail_case.now = datetime(2026, 11, 13, 8, 14, tzinfo=timezone.utc)
+        assert arena_mail.send_arena_digest(expected_session=REPORT_DAY) == "pending_morning"
+        assert not mail_case.posts
+        mail_case.now = datetime(2026, 11, 13, 8, 15, tzinfo=timezone.utc)
+        assert arena_mail.send_arena_digest(expected_session=REPORT_DAY) == "planned_without_delivery"
+        assert [kw["json"].get("action") for _, kw in mail_case.posts] == [None, "plan"]
+        assert not mail_case.messages
+    mail_case.now = datetime(2026, 11, 13, 8, 30, tzinfo=timezone.utc)
+    arena_mail.send_arena_digest(expected_session=REPORT_DAY)
+    assert len(mail_case.messages) == 1
+    assert [kw["json"].get("action") for _, kw in mail_case.posts[-2:]] == ["prepare", "confirm"]
 
 
 def test_ready_mail_is_sent_once_then_confirmed_without_changing_sender_contract(mail_case, capsys):
@@ -174,10 +201,12 @@ def test_plan_distinguishes_model_orders_from_verified_stock_signals(mail_case):
     digest = mail_case.digest
     digest["standings"][0]["plan"]["orders"] = [{"ticker": "AAA", "usd": 20, "action": "buy"}]
     report = {"arena_quality": {"eligible_tickers": ["AAA"], "required_count": 2},
-              "arena_universe": {"pending_count": 3}, "rows": [{"ticker": "AAA", "status": "wait"}]}
+              "arena_universe": {"pending_count": 3, "pending": [{"ticker": t} for t in ("CCC", "DDD", "EEE")]},
+              "rows": [{"ticker": "AAA", "status": "wait"}]}
     _, plain, html = arena_mail.render_digest(digest, report=report)
     for version in (plain, html):
         assert "1 de 5 disponibles · Pendientes: 3 · Bloqueados por calidad: 1" in version
+        assert "Cobertura parcial" in version and "Sin verificar: CCC, DDD, EEE" in version
         assert "AAA (20,00 USD) · Radar: Esperar mejor precio" in version
     digest["standings"][0]["plan"]["orders"][0]["ticker"] = "BBB"
     with pytest.raises(arena_mail.ArenaDigestError):
@@ -454,7 +483,7 @@ def test_arena_cli_recovers_after_stock_window_before_next_open(monkeypatch, mai
     monkeypatch.setenv("GITHUB_EVENT_NAME", "schedule")
     monkeypatch.delenv("ARENA_EXPECTED_SESSION", raising=False)
     monkeypatch.setattr("src.digest_schedule.daily_digest_session_date", lambda: None)
-    mail_case.now = datetime(2026, 11, 13, 8, 28, tzinfo=timezone.utc)
+    mail_case.now = datetime(2026, 11, 13, 8, 30, tzinfo=timezone.utc)
     assert arena_mail.main() == 0
     assert len(mail_case.messages) == 1
     assert mail_case.posts[-1][1]["json"]["action"] == "confirm"
@@ -591,8 +620,10 @@ def test_recovery_of_already_accepted_mail_is_not_a_second_send(monkeypatch, mai
 def test_recovery_workflow_is_arena_only_with_a_separate_delivery_lock():
     from pathlib import Path
     workflow = (Path(__file__).parents[1] / ".github/workflows/arena-mail-recovery.yml").read_text()
-    assert 'cron: "35 7 * * 1-6"' in workflow
-    assert 'cron: "35 10 * * 1-5"' in workflow
+    assert 'cron: "15 9 * * 1-5"' in workflow
+    assert 'cron: "30 9,13 * * 1-5"' in workflow
+    assert 'cron: "35 10,12 * * 1-5"' in workflow
+    assert 'cron: "35 16 * * 1-5"' in workflow
     assert "group: stock-signal-lab-arena-close-mail" in workflow
     assert "cancel-in-progress: false" in workflow
     assert "python -m scripts.send_arena_digest" in workflow

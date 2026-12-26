@@ -3,13 +3,12 @@ name: Arena · verificar ronda y correo
 on:
   workflow_dispatch:
   schedule:
-    - cron: "41 23 * * 1-5"
+    # 09:15 may save the plans, but cannot reserve or send the digest.
+    - cron: "15 9 * * 1-5"
       timezone: "Europe/Madrid"
-    - cron: "47 1 * * 2-6"
+    - cron: "30 9,13 * * 1-5"
       timezone: "Europe/Madrid"
-    - cron: "35 7 * * 1-6"
-      timezone: "Europe/Madrid"
-    - cron: "35 10 * * 1-5"
+    - cron: "35 10,12 * * 1-5"
       timezone: "Europe/Madrid"
     - cron: "35 16 * * 1-5"
       timezone: "Europe/Madrid"

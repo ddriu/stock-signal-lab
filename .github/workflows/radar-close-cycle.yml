@@ -2,9 +2,15 @@ name: Radar · revisar cierres automáticamente
 
 on:
   schedule:
-    - cron: "37 * * * *"
-    # Second collection opportunity during the overnight review window (UTC).
-    - cron: "7 0-5,20-23 * * *"
+    # Local time throughout. The code still checks each exchange's actual close.
+    - cron: "30 22 * * 1-5"
+      timezone: "Europe/Madrid"
+    - cron: "30 8 * * 1-6"
+      timezone: "Europe/Madrid"
+    - cron: "37 0-7,9-21,23 * * *"
+      timezone: "Europe/Madrid"
+    - cron: "7 1-7,21,23 * * *"
+      timezone: "Europe/Madrid"
   workflow_dispatch:
 
 permissions:

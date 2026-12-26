@@ -112,13 +112,15 @@ def test_fragment_first_render_defers_io_then_next_tick_processes_one_block(sche
         "owner": scheduler.journal.owner, "run_id": review.run_id, "view": "radar",
     }, _radar_fragment_defer=True)
     fragment = inspect.unwrap(app._radar_review_fragment)
-    kwargs = dict(strategy=StrategyConfig(), history_days=730, auto_adjust=True)
+    favorites = frozenset(universe[:-1])
+    kwargs = dict(strategy=StrategyConfig(), history_days=730, auto_adjust=True, favorite_tickers=favorites)
     fragment(scheduler.journal, universe, **kwargs)
     assert not scheduler.batches
     assert "_radar_fragment_defer" not in scheduler.state
     assert scheduler.statuses[-1][1]["activity"] == "Preparando primer bloque"
     fragment(scheduler.journal, universe, **kwargs)
     assert scheduler.batches == [tuple(universe[:BATCH_SIZE])]
+    assert all(status["favorite_tickers"] == favorites for _, status in scheduler.statuses)
     current = RadarReview.from_checkpoint(scheduler.journal.get_radar_review_checkpoint())
     assert len(current.outcomes) == BATCH_SIZE
 
