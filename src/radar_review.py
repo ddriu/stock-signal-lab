@@ -6,7 +6,7 @@ neither a browser nor its session state owns the queue or the outcomes.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 import re
 from typing import Mapping
@@ -86,13 +86,16 @@ class RadarReview:
     sessions: Mapping[str, str | None] | None = None
     paused: bool = False
     paused_at: datetime | None = None
+    # Keep a failure's clock while a retry waits in the queue, too. This
+    # distinguishes retries from first attempts after a restart or venue roll.
+    failed_at: Mapping[str, datetime] = field(default_factory=dict)
 
     @classmethod
     def start(cls, tickers, context: str, now: datetime, *, revision: int = 1,
-              mode: str = "analysis", sessions=None, outcomes=None):
+              mode: str = "analysis", sessions=None, outcomes=None, failed_at=None):
         normalized = tuple(merge_analysis_ticker_sources(tickers))
         return cls(revision, uuid4().hex, _utc(now), context, normalized, outcomes or {},
-                   mode=mode, sessions=sessions)
+                   mode=mode, sessions=sessions, failed_at=failed_at or {})
 
     def __post_init__(self) -> None:
         if type(self.revision) is not int or self.revision <= 0:
@@ -126,6 +129,12 @@ class RadarReview:
             raise ValueError("Pausa de revisión inválida.")
         if self.paused_at is not None:
             _utc(self.paused_at)
+        if not set(self.failed_at).issubset(self.tickers):
+            raise ValueError("Símbolo de reintento no válido.")
+        for ticker, stamp in self.failed_at.items():
+            if ticker in self.outcomes and self.outcomes[ticker].status in {"complete", "price_only"}:
+                raise ValueError("Un resultado confirmado no admite reintentos.")
+            _utc(stamp)
 
     @classmethod
     def from_checkpoint(cls, payload: dict | None) -> RadarReview | None:
@@ -141,6 +150,7 @@ class RadarReview:
                 payload.get("worker"), _utc(payload["lease_until"]) if payload.get("lease_until") else None,
                 payload.get("mode", "analysis"), payload.get("sessions"),
                 payload.get("paused", False), _utc(payload["paused_at"]) if payload.get("paused_at") else None,
+                {ticker: _utc(stamp) for ticker, stamp in payload.get("failed_at", {}).items()},
             )
         except (TypeError, ValueError, AttributeError, KeyError, OverflowError) as exc:
             raise ValueError("No se pudo validar el progreso guardado del Radar.") from exc
@@ -155,6 +165,14 @@ class RadarReview:
         }
         if self.sessions is not None:
             payload.update(mode=self.mode, sessions=dict(self.sessions))
+        if self.failed_at:
+            # Optional top-level v1 data: old readers ignore it. Omit absent
+            # fields with None defaults to keep large outages within 256 KiB.
+            payload["failed_at"] = {ticker: stamp.isoformat() for ticker, stamp in self.failed_at.items()}
+            for result in payload["outcomes"].values():
+                for key in ("snapshot_id", "price_date", "diagnostic_code"):
+                    if result[key] is None:
+                        del result[key]
         if self.paused:
             payload.update(paused=True, paused_at=self.paused_at.isoformat() if self.paused_at else None)
         return payload
@@ -181,15 +199,21 @@ class RadarReview:
             raise ValueError("No se puede reservar este bloque de revisión.")
         return replace(self, revision=self.revision + 1, worker=worker, lease_until=_utc(now) + _LEASE)
 
-    def release(self, outcomes: Mapping[str, RadarOutcome] | None = None) -> RadarReview:
+    def release(self, outcomes: Mapping[str, RadarOutcome] | None = None, *, now=None) -> RadarReview:
         if self.worker is None:
             raise ValueError("No hay ningún bloque reservado.")
         results = dict(outcomes or {})
         if results and tuple(results) != self.pending[:BATCH_SIZE]:
             raise ValueError("El resultado no corresponde al bloque reservado.")
+        failed_at = dict(self.failed_at)
+        for ticker, result in results.items():
+            if result.status in {"complete", "price_only"}:
+                failed_at.pop(ticker, None)
+            elif now is not None:
+                failed_at[ticker] = _utc(now)
         return replace(
             self, revision=self.revision + 1,
-            outcomes={**self.outcomes, **results}, worker=None, lease_until=None,
+            outcomes={**self.outcomes, **results}, worker=None, lease_until=None, failed_at=failed_at,
         )
 
     def retry(self, now: datetime) -> RadarReview:

@@ -299,7 +299,7 @@ def test_session_uses_actual_exchange_close_and_bounded_recovery(clock, status):
 
 @pytest.mark.parametrize("confirm_fails", [False, True])
 def test_stock_zero_entries_delivered_even_if_arena_policy_unreadable(tmp_path, monkeypatch, confirm_fails):
-    clock = pd.Timestamp("2026-12-02T21:42:30Z").to_pydatetime()
+    clock = pd.Timestamp("2026-12-03T08:00:00Z").to_pydatetime()
     path = tmp_path / "stock-mail.sqlite"
     journal = TradingJournal(path, owner="qa")
     journal.add_favorite("WAITING", recorded_by=journal.owner)
@@ -335,7 +335,7 @@ def test_stock_zero_entries_delivered_even_if_arena_policy_unreadable(tmp_path, 
 def test_friday_pending_review_recovers_within_same_run_without_duplicate(
         tmp_path, monkeypatch, capsys, with_observations):
     session = "2026-12-11"
-    clock = datetime.fromisoformat("2026-12-12T04:58:33+00:00")
+    clock = datetime.fromisoformat("2026-12-12T12:28:33+00:00")
     owner = "qa"
     journal = TradingJournal(tmp_path / "friday-mail.sqlite", owner=owner)
     preference = normalize_alert_preferences(owner=owner, email="qa@example.invalid", enabled=True)
@@ -402,6 +402,9 @@ def test_friday_pending_review_recovers_within_same_run_without_duplicate(
         assert len(mail) == 1
         assert session in mail[0][1] and "cobertura parcial" in mail[0][1]
         assert "faltan 68" in mail[0][2]
+        for body in mail[0][2:4]:
+            assert "110/178 compatibles" in body and "Sin verificar: QA110" in body
+            assert "y más en Radar." in body
         assert stock_mail.main() == 0
         assert len(mail) == 1
     else:
@@ -419,8 +422,8 @@ def test_friday_pending_review_recovers_within_same_run_without_duplicate(
 
 @pytest.mark.parametrize(("start", "should_retry"), [
     ("2026-12-11T23:58:33+00:00", False),
-    ("2026-12-12T04:40:00+00:00", False),
-    ("2026-12-12T04:58:33+00:00", True),
+    ("2026-12-12T12:10:00+00:00", False),
+    ("2026-12-12T12:28:33+00:00", True),
 ])
 def test_only_pending_recipients_are_retried_with_a_short_budget(monkeypatch, start, should_retry):
     clock = datetime.fromisoformat(start)

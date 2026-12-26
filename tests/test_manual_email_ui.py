@@ -83,9 +83,12 @@ def test_opening_and_rerunning_settings_never_sends_or_writes(monkeypatch):
     forbidden.assert_not_called()
     assert not _send(page).disabled
     assert "alice@example.test" in _text(page)
-    assert "23:00 (Madrid)" in _text(page)
-    assert "01:17" in _text(page) and "no duplica un resumen ya enviado" in _text(page)
-    assert "07:15 UTC" not in _text(page)
+    assert "Horas objetivo (Madrid)" in _text(page)
+    assert "Stock Signal Lab a las 09:00" in _text(page)
+    assert "Arena prepara el informe a las 09:15" in _text(page)
+    assert "09:30 si hay cobertura suficiente" in _text(page)
+    assert "hasta las 13:30" in _text(page)
+    assert not any(hour in _text(page) for hour in ("23:00", "01:17", "07:15 UTC"))
     assert "la cartera del grupo no está incluida" in _text(page)
     assert "no se mezclan las notas ni se exige consenso" in _text(page)
 

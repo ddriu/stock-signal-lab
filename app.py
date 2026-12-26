@@ -35,7 +35,7 @@ from src.portfolio_view_context import reconcile_home_views
 import src.runtime_compat as _analysis_runtime_module
 
 if (getattr(_analysis_runtime_module, "RUNTIME_COMPAT_VERSION", "") != "arena-universe-runtime-v3"
-        or getattr(_analysis_runtime_module, "RADAR_CLOSE_RUNTIME_VERSION", "") != "radar-recovery-runtime-v3"):
+        or getattr(_analysis_runtime_module, "RADAR_CLOSE_RUNTIME_VERSION", "") != "radar-recovery-runtime-v4"):
     _analysis_runtime_module = importlib.reload(_analysis_runtime_module)
 prepare_analysis_runtime = _analysis_runtime_module.prepare_analysis_runtime
 
@@ -7083,26 +7083,81 @@ def _request_radar_pause(owner: str, run_id: str) -> None:
     st.session_state["_radar_review_pause"] = (owner, run_id)
 
 
+_MORNING_REPORT_SCHEDULE = (
+    "Horas objetivo (Madrid): Stock Signal Lab a las 09:00 del día siguiente al cierre si hay cobertura. "
+    "Arena prepara el informe a las 09:15 de la próxima sesión de EE. UU. y prevé enviarlo "
+    "a las 09:30 si hay cobertura suficiente y se superan los controles. "
+    "Si faltan datos, la espera puede prolongarse hasta las 13:30. Los horarios no garantizan la entrega."
+)
+
+_RADAR_REASONS = {
+    **ENTRY_DATA_REASONS,
+    "provider_unavailable": "El proveedor no entregó un histórico verificable",
+    "provider_timeout": "El proveedor agotó el tiempo de espera del bloque",
+    "provider_busy": "El proveedor sigue ocupado; se puede reintentar",
+    "missing_completed_close": "La fuente no ha entregado el último cierre verificable",
+    "analysis_unavailable": "No se pudo calcular el análisis",
+    "fundamentals_incomplete": "Faltan fundamentales con cobertura suficiente",
+    "reference_unavailable": "Falta el cierre verificable del índice de referencia",
+    "storage_failed": "No se pudo confirmar el guardado",
+}
+
+
+def _render_radar_counts(review: RadarReview, tickers: tuple[str, ...], label: str) -> None:
+    """Un precio verificado puede coexistir con un fallo de cálculo o de guardado."""
+    total = len(tickers)
+    results = [review.outcomes[ticker] for ticker in tickers if ticker in review.outcomes]
+    verified = sum(result.price_verified for result in results)
+    if review.mode == "prices":
+        saved = sum(result.status == "price_only" for result in results)
+        details = f"Precios guardados: {saved} · Sin guardar por incidencia: {len(results) - saved}"
+    else:
+        complete = sum(result.status == "complete" for result in results)
+        partial = sum(result.status == "partial" for result in results)
+        details = (
+            f"Análisis completos: {complete} · Análisis parciales: {partial} · "
+            f"Sin análisis por incidencia: {len(results) - complete - partial}"
+        )
+    st.write(
+        f"**{label}: {total}** · Precios validados (fecha/unidades): {verified}  \n"
+        f"{details} · Pendientes: {total - len(results)}"
+    )
+
+
+def _render_radar_issues(review: RadarReview) -> None:
+    """Agrupa por resultado y causa sin publicar mensajes internos del proveedor."""
+    groups: dict[tuple[str, str], list[str]] = {}
+    for ticker in review.retryable:
+        result = review.outcomes[ticker]
+        status = (
+            "Precio no guardado" if review.mode == "prices"
+            else "Análisis parcial" if result.status == "partial"
+            else "Sin análisis"
+        )
+        code = result.diagnostic_code or {
+            "partial": "analysis_partial", "stale": "stale_close", "not_saved": "storage_failed",
+        }.get(result.status, "no_data")
+        reason = _RADAR_REASONS.get(code, "No se pudo verificar el resultado")
+        groups.setdefault((status, reason), []).append(ticker)
+    with st.expander("Ver qué ha faltado"):
+        for (status, reason), tickers in groups.items():
+            if len(tickers) == 1:
+                st.write(f"**{status}** · {tickers[0]}: {reason}.")
+            else:
+                st.write(f"**{status} ({len(tickers)})** · {reason}.  \n{', '.join(tickers)}")
+        if review.pending:
+            st.write(f"**Pendientes de procesar ({len(review.pending)}):** {', '.join(review.pending)}")
+
+
 def render_automatic_review_status(
     review: RadarReview | None, *, compatible: bool, now: datetime, working: bool = False,
-    activity: str = "",
+    activity: str = "", favorite_tickers: frozenset[str] | None = None,
 ) -> None:
     """Estado del trabajo guardado; consultar esta vista no descarga mercado."""
     if review is None:
         return
-    statuses = {
-        "complete": "Actualizadas",
-        "partial": "Lectura guardada, cobertura parcial",
-        "no_data": "Sin datos utilizables",
-        "stale": "Cierre antiguo",
-        "not_saved": "No se pudo guardar",
-    }
     total, pending = len(review.tickers), len(review.pending)
     done = total - pending
-    complete = sum(result.status == "complete" for result in review.outcomes.values())
-    price_verified = sum(result.price_verified is True for result in review.outcomes.values())
-    partial = sum(result.status == "partial" for result in review.outcomes.values())
-    confirmed = sum(result.status in {"complete", "price_only"} for result in review.outcomes.values())
     started = pd.Timestamp(review.started_at).tz_convert("Europe/Madrid").strftime("%d/%m · %H:%M")
     busy = review.busy(now)
     title = (
@@ -7110,7 +7165,7 @@ def render_automatic_review_status(
         else "Revisión pausada por ti" if review.paused
         else "Revisión en curso" if working or busy
         else "Revisión pausada" if pending
-        else "Revisión terminada con incidencias" if confirmed < total
+        else "Revisión terminada con incidencias" if review.retryable
         else "Revisión terminada"
     )
     st.caption(
@@ -7118,36 +7173,23 @@ def render_automatic_review_status(
     )
     if review.paused and not busy:
         st.caption("El avance confirmado se conserva. Puedes reanudarlo; el próximo cierre puede iniciar otra revisión.")
-    if review.mode == "prices":
-        st.write(f"**Precios validados (fecha/unidades): {price_verified} · Pendientes: {pending} · Incidencias: {done - confirmed}**")
-        st.caption("Esta revisión solo actualiza cierres. Los análisis anteriores se conservan; no se han recalculado.")
+    if compatible and favorite_tickers is not None:
+        favorites = tuple(t for t in review.tickers if t in favorite_tickers)
+        extra = tuple(t for t in review.tickers if t not in favorite_tickers)
+        _render_radar_counts(review, favorites, "Favoritas")
+        if extra:
+            _render_radar_counts(review, extra, "Posiciones de cartera fuera de favoritas")
     else:
-        st.write(f"**Precios validados (fecha/unidades): {price_verified} · Análisis completos: {complete} · Análisis parciales: {partial}**")
-        st.caption(f"Pendientes: {pending} · Sin análisis completo: {done - complete}. "
-                   "Una incidencia puede ser de fundamentales o referencias, no necesariamente del precio.")
+        _render_radar_counts(review, review.tickers, "Empresas de esta revisión" if compatible else "Revisión anterior")
+    if review.mode == "prices":
+        st.caption("Esta revisión solo actualiza cierres. Los análisis anteriores se conservan; no se han recalculado.")
+    elif not pending and review.retryable:
+        st.warning("No quedan empresas en cola, pero faltan análisis completos. Revisa las incidencias.")
     st.caption("Son controles internos de fecha, histórico y unidades; no equivalen a un contraste independiente con otra fuente.")
     if done < total and (working or busy):
-        st.progress(done / total, text=(f"Guardadas {done}/{total} · {activity}" if activity else "Avance guardado"))
-    if done > confirmed and not working:
-        with st.expander("Ver qué ha faltado"):
-            for status, label in statuses.items():
-                tickers = [ticker for ticker, result in review.outcomes.items() if result.status == status]
-                if status != "complete" and tickers:
-                    st.write(f"**{label} ({len(tickers)}):** {', '.join(tickers)}")
-            for ticker, result in review.outcomes.items():
-                if result.diagnostic_code:
-                    reason = {
-                        **ENTRY_DATA_REASONS,
-                        "provider_unavailable": "El proveedor no entregó un histórico verificable",
-                        "provider_timeout": "El proveedor agotó el tiempo de espera del bloque",
-                        "provider_busy": "El proveedor sigue ocupado; se puede reintentar",
-                        "missing_completed_close": "La fuente no ha entregado el último cierre verificable",
-                        "analysis_unavailable": "Cierre verificado, pero no se pudo calcular el análisis",
-                        "fundamentals_incomplete": "Faltan fundamentales con cobertura suficiente",
-                        "reference_unavailable": "Falta el cierre verificable del índice de referencia",
-                        "storage_failed": "No se pudo confirmar el guardado",
-                    }.get(result.diagnostic_code, "Análisis incompleto")
-                    st.caption(f"{ticker}: {reason}.")
+        st.progress(done / total, text=(f"Procesadas {done}/{total} · {activity}" if activity else "Avance guardado"))
+    if pending or review.retryable:
+        _render_radar_issues(review)
     if compatible and not (working or busy) and (pending or review.retryable):
         st.button(
             "Reanudar pendientes" if pending else "Reintentar solo las incidencias",
@@ -7216,8 +7258,8 @@ def _render_radar_report_status(journal, review: RadarReview | None, *, compatib
         st.caption("Archivar este informe no envía correos, no levanta la pausa de Arena ni ejecuta operaciones.")
         st.link_button("Ver informe del cierre", f"?digest={result['report_id']}")
     elif result and result.get("status") == "pending_review":
-        st.info("Análisis guardados. Arena espera a que se complete la cobertura del cierre; "
-                "el proceso automático volverá a comprobarla.")
+        st.info("Informe de Arena pendiente: aún no ha llegado la hora de preparación "
+                "o faltan datos o controles del cierre. No se confirma ningún envío.")
     elif result and result.get("status") == "empty":
         st.caption("No hay favoritas ni posiciones guardadas para preparar un informe del cierre.")
     else:
@@ -7389,6 +7431,7 @@ def _radar_review_step(
     continue_review: bool = False,
     progress_slot=None,
     close_cycle: bool = False,
+    favorite_tickers: frozenset[str] | None = None,
 ) -> tuple[RadarReview | None, bool]:
     """Read progress on navigation; work only after explicit start/resume."""
     now = datetime.now(timezone.utc)
@@ -7473,7 +7516,8 @@ def _radar_review_step(
                 st.session_state["_radar_review_last_activity"] = activity
                 with progress.container():
                     render_automatic_review_status(review, compatible=True,
-                        now=datetime.now(timezone.utc), working=True, activity=activity)
+                        now=datetime.now(timezone.utc), working=True, activity=activity,
+                        favorite_tickers=favorite_tickers)
             show_progress()
             review = _run_radar_batch(
                 journal, review, worker, history_days=history_days,
@@ -7524,6 +7568,7 @@ def _analysis_result_surface(enabled: bool):
 @st.fragment(run_every=1.0)
 def _radar_review_fragment(
     journal, universe, *, strategy, history_days, auto_adjust, alpha_vantage_key="",
+    favorite_tickers: frozenset[str] | None = None,
 ) -> None:
     """Only an explicitly armed, visible Radar processes one durable batch.
 
@@ -7546,13 +7591,15 @@ def _radar_review_fragment(
     if st.session_state.pop("_radar_fragment_defer", False):
         with slot.container():
             render_automatic_review_status(review, compatible=True,
-                now=datetime.now(timezone.utc), working=True, activity="Preparando primer bloque")
+                now=datetime.now(timezone.utc), working=True, activity="Preparando primer bloque",
+                favorite_tickers=favorite_tickers)
         return
     revision = review.revision
     review, compatible = _radar_review_step(
         journal, universe, strategy=strategy, history_days=history_days,
         auto_adjust=auto_adjust, alpha_vantage_key=alpha_vantage_key,
         continue_review=True, max_batches=1, progress_slot=slot,
+        favorite_tickers=favorite_tickers,
     )
     if (not review or not compatible or not review.pending or review.paused
             or st.session_state.get("_radar_review_notice") or review.revision == revision):
@@ -7560,7 +7607,8 @@ def _radar_review_fragment(
         st.rerun()
     with slot.container():
         render_automatic_review_status(review, compatible=True,
-            now=datetime.now(timezone.utc), working=True, activity="Bloque guardado; preparando el siguiente")
+            now=datetime.now(timezone.utc), working=True, activity="Bloque guardado; preparando el siguiente",
+            favorite_tickers=favorite_tickers)
 
 
 def _bind_radar_execution_view(view: str) -> None:
@@ -7572,7 +7620,9 @@ def _bind_radar_execution_view(view: str) -> None:
 
 
 @st.fragment(run_every=1.0)
-def _show_paused_radar_progress(journal, run_id: str, *, compatible: bool) -> None:
+def _show_paused_radar_progress(
+    journal, run_id: str, *, compatible: bool, favorite_tickers: frozenset[str] | None = None,
+) -> None:
     """Check lease release without reopening the paused download sequence."""
     try:
         current = RadarReview.from_checkpoint(journal.get_radar_review_checkpoint())
@@ -7582,7 +7632,7 @@ def _show_paused_radar_progress(journal, run_id: str, *, compatible: bool) -> No
     now = datetime.now(timezone.utc)
     if not current or current.run_id != run_id or not current.paused or not current.busy(now):
         st.rerun()
-    render_automatic_review_status(current, compatible=compatible, now=now)
+    render_automatic_review_status(current, compatible=compatible, now=now, favorite_tickers=favorite_tickers)
 
 
 def render_market_data_status(
@@ -11437,7 +11487,8 @@ def render_opportunities_page(
     radar_metrics[0].metric("Con lectura reciente", updated_count, f"de {len(catalog_summary)}")
     radar_metrics[1].metric("Entradas fuertes", count_label(strong_count))
     radar_metrics[2].metric("Candidatas", count_label(candidate_count))
-    radar_metrics[3].metric("Pendientes de revisar", pending_count)
+    radar_metrics[3].metric("Sin lectura reciente", pending_count,
+                            help="Empresas del catálogo sin lectura vigente. No es la cola de la revisión.")
     if coverage["status"] == "unavailable":
         st.warning(
             "Revisión no disponible: no hay cálculos recientes suficientes para contar "
@@ -11534,7 +11585,7 @@ def render_opportunities_page(
     if updated_count:
         st.caption(f"Total del radar · Lecturas recientes: {updated_count} · "
                    f"Candidatas por valoración global fuera de cartera: {global_candidates} · "
-                   f"Posiciones para revisar por reducción o venta: {len(exit_tickers)} · Pendientes: {pending_count}.")
+                   f"Posiciones para revisar por reducción o venta: {len(exit_tickers)} · Sin lectura reciente: {pending_count}.")
     if not visible_catalog:
         return
 
@@ -15433,11 +15484,7 @@ def render_email_alert_settings(journal: object) -> None:
             "Las preferencias pueden guardarse, pero el administrador todavía debe "
             "conectar la cuenta Gmail del proyecto."
         )
-    st.caption(
-        "Resumen automático: de lunes a viernes a las 23:00 (Madrid). "
-        "El intento de recuperación de la 01:17 corresponde al mismo cierre y "
-        "no duplica un resumen ya enviado. Las ejecuciones pueden empezar con retraso."
-    )
+    st.caption(_MORNING_REPORT_SCHEDULE)
     test_disabled = not bool(preferences.email) or not mail_configured
     if st.button(
         "Enviarme un correo de prueba",
@@ -16619,7 +16666,13 @@ def main(*, route: Route | None = None, pages=None) -> None:
                 route is None or route.key != "entradas"
             ):
                 render_market_data_status(raw_data, favorite_tickers, show_refresh=analysis_section == "Radar")
+            if analysis_section == "Radar":
+                st.caption(_MORNING_REPORT_SCHEDULE)
             if automatic_review_page:
+                review_favorites = frozenset(
+                    resolve_analysis_ticker(str(ticker))
+                    for ticker in review_favorite_tickers if str(ticker).strip()
+                )
                 requested_review = bool(st.session_state.get("_force_all_favorite_refresh")
                                         or st.session_state.get("_radar_review_resume")
                                         or st.session_state.get("_radar_price_refresh"))
@@ -16656,7 +16709,7 @@ def main(*, route: Route | None = None, pages=None) -> None:
                         _radar_review_fragment(
                             journal, review_universe, strategy=strategy,
                             history_days=max(1, (end - start).days), auto_adjust=auto_adjust,
-                            alpha_vantage_key=alpha_vantage_key,
+                            alpha_vantage_key=alpha_vantage_key, favorite_tickers=review_favorites,
                         )
                         st.caption("Puedes cambiar de página; los bloques confirmados quedan guardados. "
                                    "Para continuar al volver, pulsa «Reanudar pendientes».")
@@ -16668,9 +16721,11 @@ def main(*, route: Route | None = None, pages=None) -> None:
                 if route is None or route.key != "entradas":
                     now = datetime.now(timezone.utc)
                     if radar_review and radar_review.paused and radar_review.busy(now):
-                        _show_paused_radar_progress(journal, radar_review.run_id, compatible=radar_compatible)
+                        _show_paused_radar_progress(journal, radar_review.run_id, compatible=radar_compatible,
+                                                    favorite_tickers=review_favorites)
                     else:
-                        render_automatic_review_status(radar_review, compatible=radar_compatible, now=now)
+                        render_automatic_review_status(radar_review, compatible=radar_compatible, now=now,
+                                                       favorite_tickers=review_favorites)
                     _render_radar_report_status(journal, radar_review, compatible=radar_compatible)
                     if st.session_state.get("download_errors"):
                         with st.expander("Detalles guardados de la última consulta"):

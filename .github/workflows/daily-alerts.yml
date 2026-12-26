@@ -3,15 +3,12 @@ name: Enviar alertas diarias
 on:
   workflow_dispatch:
   schedule:
-    # Stock mail reads persisted closes, never launches the Arena stage.
-    # Calendar/publication checks run on the actual start, even with CI delay.
-    - cron: "53 22 * * 1-5"
+    # Next civil morning, including Saturday for Friday's close.
+    - cron: "0 9 * * 2-6"
       timezone: "Europe/Madrid"
-    - cron: "0 23 * * 1-5"
+    - cron: "15 10,12 * * 2-6"
       timezone: "Europe/Madrid"
-    - cron: "17 1 * * 2-6"
-      timezone: "Europe/Madrid"
-    - cron: "49 7,10 * * 2-6"
+    - cron: "30 13 * * 2-6"
       timezone: "Europe/Madrid"
   # Wake the independent mail check when the trusted automatic Radar job ends.
   # This reads persisted evidence only, not the upstream runner's artifacts.

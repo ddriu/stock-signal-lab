@@ -34,6 +34,20 @@ def test_target_uses_actual_exchange_close_and_next_open_not_email_hours(clock, 
     assert cli._target_session(datetime.fromisoformat(clock)) == target
 
 
+@pytest.mark.parametrize(("clock", "source_day"), [
+    ("2026-12-24T06:24:00+00:00", "2026-12-23"),
+    ("2026-12-24T08:14:59+00:00", "2026-12-23"),
+    ("2026-12-25T12:30:00+00:00", "2026-12-24"),
+    ("2026-12-28T08:14:59+00:00", "2026-12-24"),
+])
+def test_early_scheduler_cannot_pin_the_universe_before_a_trading_morning(
+        deployment, monkeypatch, clock, source_day):
+    monkeypatch.setenv("ARENA_CLOSE_CIRCUIT", "true")
+    monkeypatch.setattr(cli, "create_journal", lambda *_: pytest.fail("No archive read or write"))
+    assert cli.main(now=datetime.fromisoformat(clock)) == 0
+    assert deployment == [{"status": "pending_morning", "report_session": source_day}]
+
+
 def test_recovery_requests_only_owner_analysis_then_checks_actual_archive(deployment, monkeypatch, capsys):
     report = {"as_of": "2026-11-23", "review_mode": "saved_close_archive", "report_id": "a" * 64,
               "arena_quality": {"favorite_tickers": ["SYNTH"]}}

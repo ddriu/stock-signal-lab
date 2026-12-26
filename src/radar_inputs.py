@@ -83,10 +83,14 @@ def _checked(symbol, frame, clock, adjusted, prior_currency=None):
         raise DailyPriceValidationError("Mismatched instrument", code="instrument_mismatch")
     if frame.attrs.get("auto_adjust") is not adjusted:
         raise DailyPriceValidationError("Unverified adjustment basis", code="adjustment_unverified")
+    if prior_currency:
+        # A conflicting listing must not look like a retryable adjustment gap.
+        # Check only the unit metadata here; never scale unvalidated prices.
+        unit = normalize_price_frame_units(frame.iloc[:0, :0], None, require_verified=True)
+        if unit.attrs["display_currency"] != prior_currency:
+            raise DailyPriceValidationError("Mismatched listing currency", code="currency_mismatch")
     frame = validated_completed_daily_prices(symbol, frame, now=clock)
     normalized = normalize_price_frame_units(frame, None, require_verified=True)
-    if prior_currency and normalized.attrs["display_currency"] != prior_currency:
-        raise DailyPriceValidationError("Mismatched listing currency", code="currency_mismatch")
     # Keep exact dates. An exchange-specific pandas CustomBusinessDay
     # serializes as "C" without its holidays, which is not round-trippable.
     frame.index = pd.DatetimeIndex(frame.index, freq=None)

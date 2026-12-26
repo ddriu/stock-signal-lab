@@ -24,6 +24,7 @@ from src.arena_data_quality import arena_report_authorized
 from src.arena_universe import read_arena_universe_policy
 from src.arena_universe_policy import validate_arena_policy_owner
 from src.instruments import resolve_analysis_ticker
+from src.morning_review import morning
 from src.saved_close_report import archive_saved_close_report, latest_completed_us_session
 from src.hourly_market_schedule import DAILY_CLOSE_PUBLICATION_MARGIN
 from src.storage import create_journal
@@ -59,8 +60,8 @@ def _owner_scope():
 def _target_session(now=None):
     """Collect only after a closed US session and before its next opening.
 
-    This is deliberately not the 23:00–06:00 email window. It never changes
-    SMTP's schedule, invents a session or prepares an already-open round.
+    This is the data recovery window. Preparing the plans and reserving
+    the email have their own later gates on the actual opening day.
     """
     clock = datetime.now(timezone.utc) if now is None else now
     if not isinstance(clock, datetime) or clock.tzinfo is None or clock.utcoffset() is None:
@@ -130,6 +131,10 @@ def main(*, now=None) -> int:
             if pd.Timestamp(reference_clock) < calendar.session_close(latest) + DAILY_CLOSE_PUBLICATION_MARGIN:
                 _stage_output(status="pending_publication")
                 print("Arena datos: pendiente de publicación del cierre; no se prepara una ronda.")
+                return 0
+            if session and pd.Timestamp(reference_clock) < morning(session, stock=False).start:
+                _stage_output(status="pending_morning", report_session=session)
+                print("Arena datos: se espera a la mañana de la próxima sesión. Sin fijar informe.")
                 return 0
     except Exception as exc:
         print(f"::error::Arena datos: reloj o calendario no verificable ({type(exc).__name__}).", file=sys.stderr)

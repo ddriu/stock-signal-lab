@@ -14,6 +14,7 @@ from src.alerts import is_valid_email
 from src.arena_data_quality import arena_report_authorized
 from src.arena_universe import read_arena_universe_policy
 from src.email_sender import load_email_config, send_email
+from src.morning_review import arena_coverage, coverage_ready, morning
 from src.storage import create_journal
 
 ARENA = "https://ddriu-arena-ia.gabledtapir.chatgpt.site"
@@ -143,6 +144,11 @@ def render_digest(digest, *, report=None):
         required = manifest["required_count"]
         intro.append(f"Radar: {len(eligible)} de {required + pending} disponibles · "
                      f"Pendientes: {pending} · Bloqueados por calidad: {required - len(eligible)}.")
+        if not coverage_ready(required, required + pending):
+            intro.append("Cobertura parcial: no se alcanzó el 95 % evaluado. Solo se usaron señales verificadas.")
+        gaps = [item["ticker"] for item in (report.get("arena_universe") or {}).get("pending", [])]
+        if gaps:
+            intro.append("Sin verificar: " + ", ".join(gaps[:8]) + (" y más en Radar." if len(gaps) > 8 else "."))
         labels = {"entry_strong": "Entrada fuerte", "entry_candidate": "Candidata",
                   "wait": "Esperar mejor precio"}
         signals = {row["ticker"]: labels.get(row["status"], "Sin lectura")
@@ -199,6 +205,10 @@ def send_arena_digest(expected_session=None, *, report_id=None, recovery_summary
     status_only = bool(recovery_summary and now >= opening)
     if now < calendar.session_close(report_day) or (now >= opening and not status_only):
         return "omitted_outside_execution_window"
+    window = morning(report_day.isoformat(), stock=False)
+    if now < window.start:
+        return "pending_morning"
+    planning_only = not status_only and now < window.mail
     if status_only:
         from src.saved_close_report import latest_completed_us_session
         if latest_completed_us_session(reference_time=now) != report_day.isoformat():
@@ -209,9 +219,14 @@ def send_arena_digest(expected_session=None, *, report_id=None, recovery_summary
     if not arena_report_authorized(report, expected_session=report_day.isoformat(),
                                    owner="ddriu", universe_policy=policy):
         return "omitted_unverified_report"
+    # A previous deployment may already have pinned a smaller verified-only
+    # universe. Respect the shared baseline but never start it prematurely.
+    if (not status_only and now < window.cutoff and report.get("arena_universe")
+            and not coverage_ready(*arena_coverage(report))):
+        return "pending_coverage"
 
-    config = load_email_config()
-    if not config.configured or not config.sender_email:
+    config = None if planning_only else load_email_config()
+    if not planning_only and (not config.configured or not config.sender_email):
         raise ArenaDigestError("config", "smtp_not_configured")
     try:
         response = requests.post(
@@ -256,7 +271,8 @@ def send_arena_digest(expected_session=None, *, report_id=None, recovery_summary
         return data
 
     payload = {
-        "action": "prepare", "report_day": report_day.isoformat(), "report_id": report["report_id"],
+        "action": "plan" if planning_only else "prepare",
+        "report_day": report_day.isoformat(), "report_id": report["report_id"],
         "session": session.date().isoformat(), "open_at": opening.isoformat(), "close_at": closing.isoformat(),
     }
     if status_only:
@@ -268,6 +284,12 @@ def send_arena_digest(expected_session=None, *, report_id=None, recovery_summary
         return "already_accepted"
     if data["status"] == "paused":
         return "paused_data_quality"
+    if data["status"] in {"pending_morning", "pending_coverage"}:
+        return data["status"]
+    if planning_only and data["status"] == "planned" and "delivery_id" not in data:
+        return "planned_without_delivery"
+    if planning_only:
+        raise ArenaDigestError("plan", "reservation_uncertain")
     if data["status"] != "ready":
         raise ArenaDigestError(payload["action"], "reservation_uncertain")
     if not isinstance(data.get("digest"), dict) or not isinstance(data.get("delivery_id"), str):
@@ -356,7 +378,7 @@ def main():
             _record_status(status or "completed")
             return 0
         except ArenaDigestError as error:
-            if (attempt == 0 and error.phase == "prepare"
+            if (attempt == 0 and error.phase in {"prepare", "plan"}
                     and error.code in RECOVERABLE_PREPARE_CODES):
                 print(f"::warning::Arena pendiente: código={error.code}; un único reintento de preparación. Se conservan las decisiones válidas.", file=sys.stderr)
                 sleep(3)
