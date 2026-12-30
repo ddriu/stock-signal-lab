@@ -68,8 +68,11 @@ def deliver_owner(journal, group, *, now, sender=None):
             "uncertain": "unconfirmed_not_retried"}.get(result.status, result.status)
 
 
-def _record(status, session):
-    print(f"Stock Signal Lab · cierre {session} · estado={status}.")
+def _record(status, session, *, scope=None):
+    # One runner handles several journals. Never infer the primary delivery
+    # from an SMTP acceptance in a different scope or log recipient details.
+    label = f" · ámbito {scope}" if scope else ""
+    print(f"Stock Signal Lab · cierre {session}{label} · estado={status}.")
     path = os.getenv("GITHUB_STEP_SUMMARY")
     if path:
         detail = {
@@ -79,7 +82,7 @@ def _record(status, session):
             "accepted_previously": "Aceptado en un intento anterior; no se ha reenviado.",
         }.get(status, "Este estado no acredita recepción en bandeja.")
         with open(path, "a", encoding="utf-8") as output:
-            output.write(f"\nStock Signal Lab · cierre **{session}** · `{status}`. {detail}\n")
+            output.write(f"\nStock Signal Lab · cierre **{session}**{label} · `{status}`. {detail}\n")
 
 
 def main():
@@ -101,9 +104,12 @@ def main():
     if not preferences:
         _record("omitted_no_enabled_recipients", session)
     errors = 0
+    cutoff = morning(session, stock=True).cutoff
+    primary = os.environ["GITHUB_REPOSITORY_OWNER"]
 
     def attempt(preference, reference_time):
         nonlocal errors
+        scope = "principal" if preference.owner == primary else "adicional"
         try:
             journal = create_journal(preference.owner)
             if journal.owner != preference.owner or journal.owner == GROUP_PORTFOLIO_OWNER:
@@ -114,12 +120,15 @@ def main():
             errors += 1
         else:
             errors += status in {"accepted_unconfirmed", "unconfirmed_not_retried"}
-        _record(status, session)
+        _record(status, session, scope=scope)
+        if status in PENDING_AT_CUTOFF and reference_time >= cutoff:
+            print(f"::error::Stock · ámbito {scope} · cierre {session}: sin datos suficientes "
+                  "tras el corte. No se ha reservado ni enviado correo.")
+            errors += 1
         return status
 
     deferred = [preference for preference in preferences
                 if attempt(preference, clock) in PENDING_AT_CUTOFF]
-    cutoff = morning(session, stock=True).cutoff
     # A scheduler can start just before the cutoff and miss the next wake-up.
     # Keep one nearby retry in the same job, only for owners not yet sent.
     if deferred and clock < cutoff:

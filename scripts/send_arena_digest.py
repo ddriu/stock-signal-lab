@@ -332,7 +332,8 @@ def send_arena_digest(expected_session=None, *, report_id=None, recovery_summary
         error = ArenaDigestError("confirm", "reservation_uncertain")
         error.smtp_accepted = True
         raise error
-    print(f"Correo de la Arena del cierre {report_day.isoformat()} aceptado por Gmail.")
+    kind = "Resumen de estado de Arena" if status_only else "Correo de decisiones de Arena"
+    print(f"{kind} del cierre {report_day.isoformat()} aceptado por Gmail.")
     return "sent"
 
 

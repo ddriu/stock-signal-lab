@@ -61,9 +61,12 @@ Horas objetivo en Madrid. El Radar consulta cada mercado según su calendario
 y margen de publicación. Tiene turnos a las 22:30 de lunes a viernes y a las
 08:30 de lunes a sábado, además de revisiones horarias y refuerzos nocturnos.
 Stock comprueba el cierre XNYS desde las 09:00 del día civil siguiente (sábado
-para el viernes), con recuperaciones a las 10:15, 12:15 y 13:30. También se
-activa al terminar el Radar programado en main, sin adelantar la entrega.
-GitHub puede retrasar los arranques; un intento no implica aceptación de SMTP.
+para el viernes), con recuperaciones a las 10:15, 12:15, 13:30, 13:47, 14:17
+y 16:17. El Radar programado en `main` activa directamente a Stock y a Arena
+por separado al terminar, sin adelantar sus ventanas. Arena también escucha
+el fin de Stock programado. Se ignoran las activaciones encadenadas, manuales
+o de otros repositorios como origen de estos avisos; no se leen sus artefactos.
+GitHub puede retrasar u omitir arranques. Un intento no implica aceptación de SMTP.
 
 Si una revisión queda a medias, el Radar la reanuda desde el último bloque
 guardado. Los fallos recuperables vuelven a la cola en otro turno al cumplirse
@@ -92,12 +95,17 @@ tenga un cierre validado y al menos un método verificado. Una posición que
 no es favorita no eleva la cobertura. Cada método mantiene su propio filtro.
 Desde las 13:30 se admite un resumen parcial explícito con evidencia válida.
 Una cola vacía no prueba que todos los análisis estén disponibles.
+Radar distingue los análisis completos, parciales y sin datos y señala las
+incidencias sin bloquear los canales. Los registros de Radar y Stock separan
+el ámbito principal de los adicionales sin mostrar destinatarios. Si tras
+el corte Stock sigue pendiente por falta de datos o Arena no puede autorizar
+el informe, el paso indica error sin forzar ni reservar el envío.
 La fotografía de posiciones vigente se concilia por cuenta con movimientos
 posteriores, sin añadir compras anteriores omitidas en esa fotografía.
 
 Arena sigue la próxima apertura XNYS, incluso tras festivos. Desde las 09:15
 puede preparar sin reservar correo; desde las 09:30 puede hacerlo y enviar.
-Otros turnos: 10:35, 12:35, 13:30 y 16:35, además del fin del Stock programado.
+Otros turnos: 10:35, 12:35, 13:30, 13:53, 14:23 y 16:35.
 Hasta las 13:30 se exige el 95 % de su universo evaluado. El veto de calidad
 cuenta como revisado, no como elegible. Las pendientes de la política
 «solo verificados» sí cuentan en el denominador, las plazas ajenas no.

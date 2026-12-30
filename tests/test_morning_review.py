@@ -1,10 +1,10 @@
-"""Replay the 23–24 December timing and counts, never real tickers or services."""
+"""Replay December timing and counts, never real tickers or services."""
 from datetime import timedelta
 
 import pandas as pd
 import pytest
 
-from scripts import send_arena_digest as arena
+from scripts import run_arena_data, send_arena_digest as arena
 from scripts.run_stock_close_digest import deliver_owner
 from src.alerts import normalize_alert_preferences
 from src.analysis_policy import decode_policy_note, encode_policy_note
@@ -23,8 +23,8 @@ OTHER = [f"EU{i:03}.MC" for i in range(35)] + ["A.ZZ", "B.ZZ"]
 HELD = [f"H{i:03}" for i in range(8)]
 
 
-def snapshot(ticker, *, blocked=False, recovered=False, partial=False):
-    row = _observation(ticker, day=DAY)
+def snapshot(ticker, *, blocked=False, recovered=False, partial=False, day=DAY):
+    row = _observation(ticker, day=day)
     if recovered:
         row["created_at"] = "2026-12-24T07:23:21Z"
     policy = decode_policy_note(row["note"])
@@ -113,6 +113,72 @@ def test_december_recovery_does_not_freeze_early_subset_or_count_extra_holdings(
     assert "153/173 compatibles" in mail_case.messages[0][0][2]
     assert "114 de 138 disponibles" in mail_case.messages[1][0][2]
     assert mail_case.posts[1][1]["json"]["close_at"] == "2026-12-24T18:00:00+00:00"
+
+
+def test_dec30_radar_fanout_then_staggered_wakeups_preserve_one_delivery_per_channel(
+        tmp_path, monkeypatch, mail_case):
+    # 175 favorites + 8 positions: 154 complete, 4 partial, 25 unavailable.
+    # All times below are Madrid wall times. No live journal, models or mail.
+    day = "2026-12-29"
+    rows = [snapshot(t, day=day, partial=t in US[125:129])
+            for t in US[:129] + OTHER[:24] + HELD[:5]]
+    journal = journal_for(US + OTHER, rows, owner="ddriu")
+    journal.open_positions = lambda: pd.DataFrame({"ticker": HELD})
+    db = TradingJournal(tmp_path / "dec30.sqlite", owner=journal.owner)
+    db.save_alert_preferences(normalize_alert_preferences(owner=db.owner, enabled=True,
+        email="synthetic@example.invalid", include_group=False))
+    for method in ("get_alert_preferences", "save_daily_score_report", "get_daily_score_report",
+                   "get_daily_digest_status", "claim_daily_digest", "finish_daily_digest",
+                   "get_latest_daily_score_report"):
+        setattr(journal, method, getattr(db, method))
+    monkeypatch.setenv("ARENA_DATA_OWNER", journal.owner)
+    monkeypatch.setenv("ARENA_CLOSE_CIRCUIT", "true")
+    monkeypatch.setattr(run_arena_data, "create_journal", lambda owner: journal)
+    outputs = []
+    monkeypatch.setattr(run_arena_data, "_stage_output", lambda **values: outputs.append(values))
+    monkeypatch.setattr(arena, "arena_report_authorized", arena_report_authorized)
+    mail_case.journal.get_daily_score_report = db.get_daily_score_report
+    mail_case.journal.get_arena_universe_policy = journal.get_arena_universe_policy
+    mail_case.digest.update(report_day=day, open_at="2026-12-30T14:30:00Z")
+    mail_case.prepare = response({"status": "ready", "delivery_id": "d" * 64, "digest": mail_case.digest})
+
+    def clock(hm):
+        return pd.Timestamp(f"2026-12-30T{hm}:00+01:00").to_pydatetime()
+
+    def stage(hm):
+        mail_case.now = clock(hm)
+        assert run_arena_data.main(now=mail_case.now) == 0
+        return outputs[-1]
+
+    def stock(hm):
+        return deliver_owner(journal, None, now=clock(hm), sender=arena.send_email)
+
+    # Stock and Arena are woken independently by Radar before the cutoff.
+    assert stock("12:13") == "pending_review"
+    assert stage("12:13")["status"] == "pending_review"
+    assert not mail_case.messages and not mail_case.posts
+    assert db.get_latest_daily_score_report(for_arena=True) is None
+
+    # Missing 13:30 on both schedules need not lose the entire day.
+    assert stock("13:47") == "smtp_accepted"
+    assert db.get_latest_daily_score_report(for_arena=True) is None
+    ready = stage("13:53")
+    assert ready["status"] == "ready" and ready["report_session"] == day
+    assert arena.send_arena_digest(report_id=ready["report_id"], recovery_summary=True) == "sent"
+    mail_case.prepare = response({"status": "accepted"})
+    assert stock("14:17") == "accepted_previously"
+    assert stage("14:23") == ready
+    assert arena.send_arena_digest(report_id=ready["report_id"], recovery_summary=True) == "already_accepted"
+    assert stock("16:17") == "accepted_previously"
+    assert stage("16:35") == {**ready, "status": "status_only"}
+    # Worker reports the earlier decision-mail claim to a late status request.
+    mail_case.summary = response({"status": "accepted"})
+    assert arena.send_arena_digest(report_id=ready["report_id"], recovery_summary=True) == "already_accepted"
+    assert [kw["json"]["action"] for _, kw in mail_case.posts if "action" in kw["json"]] == [
+        "prepare", "confirm", "prepare", "summary"]
+    assert len(mail_case.messages) == 2
+    assert "153/173 compatibles" in mail_case.messages[0][0][2]
+    assert "cobertura parcial" in mail_case.messages[0][0][1]
 
 
 @pytest.mark.parametrize("stock,clock", [(True, "08:00"), (False, "08:15")])

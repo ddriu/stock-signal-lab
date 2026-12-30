@@ -10,13 +10,18 @@ on:
       timezone: "Europe/Madrid"
     - cron: "35 10,12 * * 1-5"
       timezone: "Europe/Madrid"
+    # Independent fallbacks after the coverage cutoff, before the US open.
+    - cron: "53 13 * * 1-5"
+      timezone: "Europe/Madrid"
+    - cron: "23 14 * * 1-5"
+      timezone: "Europe/Madrid"
     - cron: "35 16 * * 1-5"
       timezone: "Europe/Madrid"
-  # GitHub can miss an individual cron. Use the end of the scheduled Stock
-  # run as a second wake-up, including when that run fails. Do not consume any
-  # outputs or artifacts from it: Arena reads and verifies its own evidence.
+  # Direct fan-out: Radar wakes both channels. A chained Stock run could
+  # itself be skipped (e.g. manual Radar); never trust nested workflow_run.
+  # Also keep scheduled Stock as a fallback. No upstream artifacts or inputs.
   workflow_run:
-    workflows: ["Enviar alertas diarias"]
+    workflows: ["Radar · revisar cierres automáticamente", "Enviar alertas diarias"]
     types: [completed]
     branches: [main]
 

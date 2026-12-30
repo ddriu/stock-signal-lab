@@ -1,4 +1,5 @@
 """Scheduled price and analysis collection. It cannot send mail or run Arena."""
+from collections import Counter
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 import logging
@@ -9,15 +10,43 @@ from src.radar_cycle import scheduled_cycle
 from src.storage import GROUP_PORTFOLIO_OWNER, create_journal, load_supabase_config
 
 
+def _report_review(review, scope):
+    """Queue exhaustion is not full analysis coverage or evidence of delivery."""
+    if review is None or review.paused:
+        state = "sin_lista" if review is None else "pausado_por_usuario"
+        print(f"Radar automático: {state}. Ámbito {scope}.")
+        return
+    counts = Counter(outcome.status for outcome in review.outcomes.values())
+    pending = len(review.pending)
+    total = len(review.tickers)
+    if pending:
+        state = "pendiente"
+    elif counts["complete"] < total:
+        state = "con_incidencias"
+    else:
+        state = "completo"
+    # Warn in Actions without failing the collector: the downstream workers
+    # independently assess their coverage, timing and delivery reservations.
+    prefix = "" if state == "completo" else "::warning::"
+    print(f"{prefix}Radar automático: {state}. Ámbito {scope}. "
+          f"Análisis completos={counts['complete']}/{total}, parciales={counts['partial']}, "
+          f"sin datos={counts['no_data']}, pendientes={pending}, obsoletos={counts['stale']}, "
+          f"sin guardar={counts['not_saved']}, solo precio={counts['price_only']}. "
+          "Bloques confirmados no se repiten.")
+
+
 def _review_owners(owners, deadline, quiet):
     """Give each scope a first turn, then reclaim unused time for long queues."""
     failed = False
+    primary = owners[0]
     for turn in range(2):
         remaining = []
         for index, name in enumerate(owners):
+            scope = "principal" if name == primary else "adicional"
             budget = (deadline - monotonic()) / (len(owners) - index)
             if budget <= 0:
-                print("Radar automático: pendiente por límite de ejecución; continúa en el siguiente intento.")
+                print(f"::warning::Radar automático: pendiente por límite de ejecución. Ámbito {scope}; "
+                      "continúa en el siguiente intento.")
                 return failed
             try:
                 with redirect_stdout(quiet), redirect_stderr(quiet):
@@ -32,12 +61,9 @@ def _review_owners(owners, deadline, quiet):
                         and review.worker is None and review.mode == "analysis"):
                     remaining.append(name)
                     continue
-                state = ("sin_lista" if review is None else "pausado_por_usuario" if review.paused
-                         else "pendiente" if review.pending
-                         else "con_incidencias" if review.retryable else "completo")
-                print(f"Radar automático: {state}. Bloques confirmados no se repiten.")
+                _report_review(review, scope)
             except Exception as exc:
-                print(f"::error::Radar automático: trabajo pendiente ({type(exc).__name__}).")
+                print(f"::error::Radar automático: trabajo pendiente ({type(exc).__name__}). Ámbito {scope}.")
                 failed = True
         owners = remaining
     return failed

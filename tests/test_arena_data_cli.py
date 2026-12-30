@@ -48,6 +48,15 @@ def test_early_scheduler_cannot_pin_the_universe_before_a_trading_morning(
     assert deployment == [{"status": "pending_morning", "report_session": source_day}]
 
 
+def test_missing_authorization_after_cutoff_is_not_a_successful_round(deployment, monkeypatch):
+    monkeypatch.setenv("ARENA_CLOSE_CIRCUIT", "true")
+    journal = SimpleNamespace(owner="synthetic-owner", get_latest_daily_score_report=lambda **_: None)
+    monkeypatch.setattr(cli, "create_journal", lambda *_: journal)
+    monkeypatch.setattr(cli, "archive_saved_close_report", lambda *_a, **_kw: SimpleNamespace(status="blocked"))
+    assert cli.main(now=datetime.fromisoformat("2026-12-30T12:53:00+00:00")) == 1
+    assert deployment == [{"status": "pending_data", "report_session": "2026-12-29", "report_id": ""}]
+
+
 def test_recovery_requests_only_owner_analysis_then_checks_actual_archive(deployment, monkeypatch, capsys):
     report = {"as_of": "2026-11-23", "review_mode": "saved_close_archive", "report_id": "a" * 64,
               "arena_quality": {"favorite_tickers": ["SYNTH"]}}

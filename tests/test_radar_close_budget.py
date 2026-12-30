@@ -1,5 +1,6 @@
 """Reproduce the uneven scheduled queue with no external providers or mail."""
 from datetime import datetime, timezone
+from io import StringIO
 from types import SimpleNamespace
 
 import numpy as np
@@ -11,7 +12,7 @@ from src.hourly_market_schedule import _calendar
 from src.journal import TradingJournal
 from src.radar_cycle import scheduled_cycle
 from src.radar_inputs import RadarInputReader, RadarInputs
-from src.radar_review import RadarReview
+from src.radar_review import RadarOutcome, RadarReview
 
 
 CLOCK = datetime(2026, 12, 18, 23, tzinfo=timezone.utc)
@@ -81,6 +82,40 @@ def test_scheduled_worker_reclaims_idle_turns_without_repeating_blocks(tmp_path,
     assert not result.pending and len(result.retryable) == 178
     output = capsys.readouterr().out
     assert "con_incidencias" in output and owner not in output and "QA000" not in output
+    assert "con_incidencias. Ámbito principal." in output
+    assert "pausado_por_usuario. Ámbito adicional." in output
+
+
+def test_exhausted_queue_reports_incomplete_primary_even_when_other_scope_finishes(monkeypatch, capsys):
+    symbols = [f"QA{i:03d}" for i in range(183)]
+    good = RadarOutcome("complete", "complete", "2026-12-29", price_verified=True)
+    partial = RadarOutcome("partial", "partial", "2026-12-29", price_verified=True)
+    results = [good] * 154 + [partial] * 4 + [RadarOutcome("no_data")] * 25
+    reviews = {
+        "owner-private": RadarReview.start(symbols, "a" * 64, CLOCK, outcomes=dict(zip(symbols, results))),
+        "extra-private": RadarReview.start(["HIDDEN"], "b" * 64, CLOCK, outcomes={"HIDDEN": good}),
+    }
+    monkeypatch.setattr(worker, "create_journal", lambda name: SimpleNamespace(owner=name))
+    monkeypatch.setattr(worker, "scheduled_cycle", lambda journal, **kw: reviews[journal.owner])
+    assert not worker._review_owners(list(reviews), worker.monotonic() + 10, StringIO())
+    output = capsys.readouterr().out
+    primary, extra = output.splitlines()
+    assert primary.startswith("::warning::Radar automático: con_incidencias. Ámbito principal.")
+    assert "completos=154/183, parciales=4, sin datos=25, pendientes=0" in primary
+    assert extra.startswith("Radar automático: completo. Ámbito adicional.")
+    assert all(value not in output for value in [*reviews, "HIDDEN", "QA000"])
+
+
+def test_held_or_unusable_results_are_not_complete_analyses(capsys):
+    results = {"FIRST": RadarOutcome("price_only", price_date="2026-12-29", price_verified=True),
+               "SECOND": RadarOutcome("stale"), "THIRD": RadarOutcome("not_saved")}
+    review = RadarReview.start([*results, "FOURTH"], "a" * 64, CLOCK, outcomes=results)
+    worker._report_review(review, "principal")
+    output = capsys.readouterr().out
+    assert output.startswith("::warning::Radar automático: pendiente.")
+    assert "completos=0/4, parciales=0, sin datos=0, pendientes=1" in output
+    assert "obsoletos=1, sin guardar=1, solo precio=1" in output
+    assert "FIRST" not in output and "FOURTH" not in output
 
 
 @pytest.mark.parametrize("truncated", [False, True])

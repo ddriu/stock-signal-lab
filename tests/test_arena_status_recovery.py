@@ -7,7 +7,7 @@ from scripts import send_arena_digest as cli
 from test_arena_digest import mail_case  # shared synthetic transport fixture
 
 
-def test_after_open_recovery_sends_labeled_status_without_prepare(mail_case, monkeypatch):
+def test_after_open_recovery_sends_labeled_status_without_prepare(mail_case, monkeypatch, capsys):
     mail_case.now = datetime.fromisoformat("2026-11-13T16:00:00+00:00")
     mail_case.digest.update(mode="status", last_session_day="2026-11-12",
                            planning_status="no_current_plan")
@@ -22,6 +22,7 @@ def test_after_open_recovery_sends_labeled_status_without_prepare(mail_case, mon
 
     monkeypatch.setattr(cli.requests, "post", post)
     assert cli.send_arena_digest(recovery_summary=True) == "sent"
+    assert "Resumen de estado de Arena del cierre 2026-11-12 aceptado por Gmail" in capsys.readouterr().out
     actions = [kwargs["json"].get("action") for _, kwargs in mail_case.posts]
     assert actions == [None, "summary", "confirm"]
     payload = mail_case.posts[1][1]["json"]
