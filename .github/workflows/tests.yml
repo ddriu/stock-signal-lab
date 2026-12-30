@@ -82,3 +82,6 @@ jobs:
 
       - name: Validar informes vigentes, exclusiones exactas y cuarentena de Arena
         run: node scripts/validate_arena_universe_policy_guard.mjs "$GITHUB_WORKSPACE"
+
+      - name: Validar permisos y solo lectura del supervisor de Arena
+        run: node scripts/validate_supervisor_readonly.mjs "$GITHUB_WORKSPACE"
