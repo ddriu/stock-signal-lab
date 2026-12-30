@@ -78,7 +78,7 @@ def mail_case(monkeypatch):
             return state.credentials
         assert url == arena_mail.ARENA + "/api/arena/daily-mail"
         action = kwargs["json"]["action"]
-        assert action in {"plan", "prepare", "confirm"}
+        assert action in {"plan", "prepare", "confirm", "summary"}
         return getattr(state, action)
 
     def sender(*args, **kwargs):
@@ -165,7 +165,7 @@ def test_ready_mail_is_sent_once_then_confirmed_without_changing_sender_contract
         "delivery_id": "d" * 64}
     for _, request in mail_case.posts:
         assert request["allow_redirects"] is False
-    assert "aceptado por Gmail" in capsys.readouterr().out
+    assert "Correo de decisiones de Arena del cierre 2026-11-12 aceptado por Gmail" in capsys.readouterr().out
 
 
 def test_plan_email_uses_structured_orders_in_short_mobile_blocks(mail_case):
@@ -623,6 +623,8 @@ def test_recovery_workflow_is_arena_only_with_a_separate_delivery_lock():
     assert 'cron: "15 9 * * 1-5"' in workflow
     assert 'cron: "30 9,13 * * 1-5"' in workflow
     assert 'cron: "35 10,12 * * 1-5"' in workflow
+    assert 'cron: "53 13 * * 1-5"' in workflow
+    assert 'cron: "23 14 * * 1-5"' in workflow
     assert 'cron: "35 16 * * 1-5"' in workflow
     assert "group: stock-signal-lab-arena-close-mail" in workflow
     assert "cancel-in-progress: false" in workflow
@@ -633,17 +635,20 @@ def test_recovery_workflow_is_arena_only_with_a_separate_delivery_lock():
     assert "  push:" not in workflow
 
 
-def test_arena_wakes_after_a_trusted_scheduled_stock_run_even_if_it_failed():
+def test_arena_wakes_directly_after_trusted_scheduled_radar_or_stock_even_on_failure():
     from pathlib import Path
     workflows = Path(__file__).parents[1] / ".github/workflows"
     arena = (workflows / "arena-mail-recovery.yml").read_text()
     stock = (workflows / "daily-alerts.yml").read_text()
     stock_name = stock.splitlines()[0].removeprefix("name: ")
-    assert f'workflows: ["{stock_name}"]' in arena
+    radar_name = (workflows / "radar-close-cycle.yml").read_text().splitlines()[0].removeprefix("name: ")
+    assert f'workflows: ["{radar_name}", "{stock_name}"]' in arena
+    assert f'workflows: ["{radar_name}"]' in stock
     assert "types: [completed]" in arena and "branches: [main]" in arena
     job_guard = arena.split("    if: >-", 1)[1].split("    concurrency:", 1)[0]
     assert "github.ref == 'refs/heads/main'" in job_guard
     assert "github.event.workflow_run.event == 'schedule'" in job_guard
+    assert "github.event.workflow_run.event == 'workflow_run'" not in job_guard
     assert "github.event.workflow_run.head_repository.full_name == github.repository" in job_guard
     assert "conclusion" not in job_guard
     assert "download-artifact" not in arena and "head_sha" not in arena

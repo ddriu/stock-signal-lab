@@ -159,7 +159,8 @@ def main(*, now=None) -> int:
                 archive = archive_saved_close_report(journal, reference_time=reference_clock,
                     include_methods=True, defer_incomplete=session is not None)
                 if archive.status == "pending_review":
-                    print(f"Arena datos: cobertura parcial del {target}; se espera al Radar sin fijar la ronda.")
+                    print(f"Arena datos: revisión pendiente del {target} "
+                          f"({archive.valid_count}/{archive.row_count} evaluadas); sin fijar la ronda.")
                     _stage_output(status="pending_review", report_session=target, report_id="")
                     return 0
                 saved = _authorized_saved_report(journal, target, reference_clock, closing_worker=True)
@@ -167,6 +168,12 @@ def main(*, now=None) -> int:
                      else "status_only")
             print(f"Arena datos: {state} · cierre {target}. Sin correo ni modelos en este paso.")
             _stage_output(status=state, report_session=target, report_id=saved["report_id"] if saved else "")
+            if state == "pending_data":
+                print("::error::Arena: no hay informe autorizado tras el corte. Sin plan ni envío.")
+                return 1
+            if state == "status_only":
+                print("::notice::Arena: sesión ya abierta. Solo se permite un resumen de estado, "
+                      "no se crean decisiones retroactivas.")
             return 0
         saved = _authorized_saved_report(journal, session, reference_clock)
         if saved is not None:

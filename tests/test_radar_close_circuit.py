@@ -396,7 +396,7 @@ def test_friday_pending_review_recovers_within_same_run_without_duplicate(
     monkeypatch.setattr(stock_mail, "send_saved_close_digest",
         lambda value, **kwargs: send_saved_close_digest(value, **{**kwargs, "sender": sender}))
 
-    assert stock_mail.main() == 0
+    assert stock_mail.main() == (0 if with_observations else 1)
     assert waits == [87]
     if with_observations:
         assert len(mail) == 1
@@ -418,6 +418,7 @@ def test_friday_pending_review_recovers_within_same_run_without_duplicate(
         assert "estado=smtp_accepted" in output and "estado=accepted_previously" in output
     else:
         assert "estado=pending_data" in output and "estado=smtp_accepted" not in output
+        assert "::error::Stock · ámbito principal" in output
 
 
 @pytest.mark.parametrize(("start", "should_retry"), [
@@ -425,7 +426,7 @@ def test_friday_pending_review_recovers_within_same_run_without_duplicate(
     ("2026-12-12T12:10:00+00:00", False),
     ("2026-12-12T12:28:33+00:00", True),
 ])
-def test_only_pending_recipients_are_retried_with_a_short_budget(monkeypatch, start, should_retry):
+def test_only_pending_recipients_are_retried_with_a_short_budget(monkeypatch, start, should_retry, capsys):
     clock = datetime.fromisoformat(start)
     calls = []
 
@@ -448,7 +449,7 @@ def test_only_pending_recipients_are_retried_with_a_short_budget(monkeypatch, st
     scoped = {name: SimpleNamespace(owner=name) for name in ("first", "second")}
     group = SimpleNamespace(list_enabled_alert_preferences=lambda: list(scoped.values()))
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
-    monkeypatch.setenv("GITHUB_REPOSITORY_OWNER", "qa")
+    monkeypatch.setenv("GITHUB_REPOSITORY_OWNER", "second")
     monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
     monkeypatch.setattr(stock_mail, "datetime", Clock)
     monkeypatch.setattr(stock_mail, "sleep", wait)
@@ -457,6 +458,11 @@ def test_only_pending_recipients_are_retried_with_a_short_budget(monkeypatch, st
     monkeypatch.setattr(stock_mail, "deliver_owner", deliver)
     assert stock_mail.main() == 0
     assert calls == ["first", "second"] + (["second"] if should_retry else [])
+    output = capsys.readouterr().out
+    assert "ámbito adicional · estado=smtp_accepted" in output
+    assert "ámbito principal · estado=pending_review" in output
+    assert ("ámbito principal · estado=smtp_accepted" in output) == should_retry
+    assert "first" not in output and "second" not in output
 
 
 def test_same_synthetic_provider_wait_before_and_after_first_durable_block():

@@ -122,7 +122,9 @@ def test_workflow_preserves_daily_schedule_and_adds_bounded_recovery():
     assert 'cron: "0 9 * * 2-6"' in workflow
     assert 'cron: "15 10,12 * * 2-6"' in workflow
     assert 'cron: "30 13 * * 2-6"' in workflow
-    assert workflow.count('timezone: "Europe/Madrid"') == 3
+    assert 'cron: "47 13 * * 2-6"' in workflow
+    assert 'cron: "17 14,16 * * 2-6"' in workflow
+    assert workflow.count('timezone: "Europe/Madrid"') == workflow.count("- cron:")
     radar = (Path(__file__).parents[1] / ".github/workflows/radar-close-cycle.yml").read_text()
     assert 'cron: "30 22 * * 1-5"' in radar
     assert 'cron: "30 8 * * 1-6"' in radar

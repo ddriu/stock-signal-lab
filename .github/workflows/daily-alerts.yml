@@ -10,6 +10,12 @@ on:
       timezone: "Europe/Madrid"
     - cron: "30 13 * * 2-6"
       timezone: "Europe/Madrid"
+    # Do not rely on a single 13:30 job being dispatched. Each attempt
+    # checks the original per-recipient/session claim before doing any work.
+    - cron: "47 13 * * 2-6"
+      timezone: "Europe/Madrid"
+    - cron: "17 14,16 * * 2-6"
+      timezone: "Europe/Madrid"
   # Wake the independent mail check when the trusted automatic Radar job ends.
   # This reads persisted evidence only, not the upstream runner's artifacts.
   workflow_run:
