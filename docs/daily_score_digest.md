@@ -55,6 +55,32 @@ Las tablas nuevas tienen RLS y permisos exclusivamente del backend
 `service_role`. No se publican informes privados en GitHub ni se guardan claves,
 destinatarios o mensajes completos de error SMTP en las entregas.
 
+## Supervisor de sesión
+
+`market-supervisor.yml` usa servidores de GitHub, a las 10:45 y 14:30 de
+Madrid de lunes a viernes. Consulta el calendario XNYS antes de acceder a
+datos. En un festivo no hay comprobación ni aviso. GitHub puede retrasar o
+descartar programaciones; el supervisor no puede avisar si no llega a arrancar.
+
+* Radar: cierres publicados de cada plaza y favoritas actuales del titular.
+  Las no compatibles quedan fuera del denominador. A las 10:45 se distingue
+  la espera normal de la falta total de evidencia. A las 14:30 se señala una
+  cobertura verificada inferior al 95 %, aunque se haya enviado un parcial.
+* Stock: una entrega confirmada del titular y del destinatario previsto,
+  vinculada al informe del cierre XNYS anterior. El viernes se comprueba por
+  su fecha de cierre, aunque su correo fuera el sábado.
+* Arena: una planificación pendiente o liquidada, cuatro decisiones de
+  participantes distintos anteriores a la apertura, informe autorizado
+  y una aceptación de correo normal. Un resumen no sustituye al plan.
+  Reservas inciertas no prueban aceptación; esta no acredita llegada al buzón.
+
+Las lecturas de Arena pasan por `supervisor_arena_status` (solo servicio,
+sin órdenes ni claves). El despliegue en main prueba las lecturas sin enviar
+avisos. Solo un control programado fallido en su primer intento puede emitir
+un aviso técnico al titular habilitado. Un reintento de Actions no lo repite.
+Si el canal de aviso no está operativo, la ejecución queda fallida en GitHub.
+No se ejecutan recogidas, rondas ni reenvíos desde este flujo.
+
 ## Horario y entrega
 
 Horas objetivo en Madrid. El Radar consulta cada mercado según su calendario
