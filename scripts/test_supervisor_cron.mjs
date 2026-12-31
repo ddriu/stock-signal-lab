@@ -141,7 +141,7 @@ try {
     await query("select set_config('fake.clock',$1,false)", [when]);
     await db.exec("select supervisor_private.tick()");
   };
-  const checks = () => query('select slot,result from supervisor_private.checks order by slot');
+  const checks = () => query('select slot,result from supervisor_private.checks order by market_day,slot');
   const incident = async (when, slot='10:45') => {
     await query("select set_config('fake.clock',$1,false)", [when]);
     return (await query('select supervisor_private.incident($1) as alert',[slot]))[0].alert;
@@ -182,6 +182,99 @@ try {
   assert.deepEqual(fault.result.issues, ['UNVERIFIED']);
   assert.doesNotMatch(JSON.stringify(fault), /PRIVATE-SYNTHETIC/);
   console.log('PASS isolated Cron slots, calendar, permissions, Radar, Stock, Arena and idempotence');
+
+  // Nothing can leave this in-memory database: Vault and pgsql-http are fixtures.
+  const sourceChecks = await checks();
+  const resend = await readFile(new URL(
+    '../supabase/migrations/20261231151657_market_supervisor_notifier.sql', import.meta.url), 'utf8');
+  await db.exec(`
+    create schema vault;
+    create schema extensions;
+    create table vault.decrypted_secrets(name text primary key, decrypted_secret text);
+    create type extensions.http_header as (field varchar, value varchar);
+    create type extensions.http_request as
+      (method varchar, uri varchar, headers extensions.http_header[], content_type varchar, content varchar);
+    create type extensions.http_response as
+      (status integer, content_type varchar, headers extensions.http_header[], content varchar);
+    create sequence supervisor_private.attempts;
+    create table supervisor_private.calls(request extensions.http_request);
+    create function extensions.http(req extensions.http_request) returns extensions.http_response
+    language plpgsql as $$
+    begin
+      perform nextval('supervisor_private.attempts');
+      insert into supervisor_private.calls values(req);
+      case current_setting('fake.http',true)
+        when 'timeout' then raise exception 'PRIVATE-FAILURE';
+        when 'invalid' then return (200,'application/json',null,'{"error":"PRIVATE-BODY"}')::extensions.http_response;
+        when 'rejected' then return (401,'application/json',null,'{"error":"PRIVATE-BODY"}')::extensions.http_response;
+        else return (200,'application/json',null,'{"id":"fake"}')::extensions.http_response;
+      end case;
+    end $$;
+  `);
+  await db.exec(resend
+    .replaceAll('statement_timestamp()', "current_setting('fake.clock')::timestamptz"));
+  const alertJobs = await query("select schedule,command from cron.job where command like '%notify_incident(%'");
+  assert.deepEqual(alertJobs.map(j => j.schedule).sort(), ['33 12,13 * * 1-5', '48 8,9 * * 1-5']);
+  assert.doesNotMatch(JSON.stringify(alertJobs), /https?:|@|bearer|password|daily_mail|daily_digest/i);
+  const notify = async (when, response='ok') => {
+    await query("select set_config('fake.clock',$1,false),set_config('fake.http',$2,false)", [when,response]);
+    await db.exec('select supervisor_private.notify_incident()');
+  };
+  const notices = () => query('select * from supervisor_private.notices order by market_day,slot');
+  assert.deepEqual(await notices(), [], 'Installing the notifier does not replay checks');
+  await notify('2027-01-06T09:48Z');
+  assert.deepEqual((await notices()).map(row=>row.status), ['unconfigured']);
+  await db.exec(`
+    insert into vault.decrypted_secrets values
+      ('stock_supervisor_resend_key','re_synthetic_123456789012345678901234567890'),
+      ('stock_supervisor_from','incident@example.invalid');
+  `);
+  for (const when of ['2027-01-01T09:48Z','2027-01-05T09:48Z','2027-01-07T09:48Z',
+      '2027-01-05T13:32Z','2027-01-05T13:34Z','2027-07-06T09:48Z']) {
+    await notify(when);
+  }
+  assert.equal((await notices()).length, 1, 'No notices outside the slot or for holidays, success or waits');
+  assert.deepEqual(await query('select * from supervisor_private.calls'), []);
+
+  for (const [when, response] of [
+    ['2027-01-05T13:33Z','ok'],       // Arena mail missing
+    ['2027-01-08T09:48Z','rejected'], // no check, HTTP failure
+    ['2027-01-11T13:33Z','timeout'],  // ambiguous delivery
+    ['2027-01-12T13:33Z','invalid'],  // HTTP 200 without provider id
+    ['2027-07-06T08:48Z','ok'],       // summer, no check
+  ]) {
+    await notify(when, response);
+    await notify(when);  // Repeated cron invocation must not retry or overwrite a failure.
+  }
+  const audit = await notices();
+  assert.deepEqual(audit.map(row=>[row.slot,row.status]), [
+    ['14:30','accepted'], ['10:45','unconfigured'], ['10:45','failed'],
+    ['14:30','uncertain'], ['14:30','uncertain'], ['10:45','accepted'],
+  ]);
+  assert.doesNotMatch(JSON.stringify(audit), /PRIVATE|@|re_synthetic|authorization|Bearer/i);
+  assert.equal(Number((await query('select last_value from supervisor_private.attempts'))[0].last_value), 5);
+  const calls = await query('select to_jsonb(request) as req from supervisor_private.calls');
+  const keys = new Set();
+  for (const {req} of calls) {
+    assert.equal(req.method, 'POST');
+    assert.equal(req.uri, 'https://api.resend.com/emails');
+    const headers = Object.fromEntries(req.headers.map(h=>[h.field.toLowerCase(), h.value]));
+    assert.match(headers.authorization, /^Bearer re_synthetic_/);
+    assert.match(headers['idempotency-key'], /^stock-arena\/2027-\d\d-\d\d\/(1045|1430)$/);
+    keys.add(headers['idempotency-key']);
+    const body = JSON.parse(req.content);
+    assert.deepEqual([body.to].flat().map(x=>x.toLowerCase()), ['test@example.invalid']);
+    assert.doesNotMatch(req.content, /PRIVATE|re_synthetic|snapshot_id|delivery_key|stock_report_id/);
+  }
+  assert.equal(keys.size, calls.length, 'Different incidents must not claim the same provider key');
+  for (const role of ['anon', 'authenticated', 'service_role']) {
+    const [access] = await query(`select
+      has_table_privilege($1,'supervisor_private.notices','SELECT') as read,
+      has_function_privilege($1,'supervisor_private.notify_incident()','EXECUTE') as run`, [role]);
+    assert.deepEqual(access, {read: false, run: false}, role);
+  }
+  assert.deepEqual(await checks(), sourceChecks, 'Alerts must not modify source observations');
+  console.log('PASS synthetic Resend, no backfills, sanitized failures, exactly one attempt per failing slot');
 } finally {
   await db.close();
 }

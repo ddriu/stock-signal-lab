@@ -78,20 +78,30 @@ En festivos no se crea fila ni aviso. El flujo de GitHub
   Reservas inciertas no prueban aceptación; esta no acredita llegada al buzón.
 
 Las lecturas de Arena pasan por el agregado privado `supervisor_arena_status`.
-Dos tareas en la nube, externas a GitHub, consultan solo
-`select supervisor_private.incident('10:45')` o su equivalente para `14:30`
+Dos trabajos independientes de Supabase Cron consultan
+`supervisor_private.incident('10:45')` o su equivalente para `14:30`
 tres minutos después del turno. Devuelve NULL si no se debe avisar; si faltó
-el registro en un día de mercado devuelve NO_CHECK tras dos minutos. El canal
-es una notificación en el chat, no un tercer correo. Un error de conexión
-impide verificar el turno y no acredita un fallo de la ronda o de Gmail.
-Las tareas necesitan el conector de Supabase. No se ejecutan recogidas,
-rondas ni reenvíos desde este flujo.
+el registro en un día de mercado devuelve NO_CHECK tras dos minutos.
+Solo las incidencias se notifican por Resend al destinatario habilitado de
+Stock. No se ejecutan recogidas, rondas ni reenvíos desde este flujo.
+
+La extensión http reside en `extensions`; el emisor solo en `supervisor_private`. Guardar únicamente
+en Supabase Vault `stock_supervisor_resend_key` (clave de solo envío de Resend) y
+`stock_supervisor_from` (dirección remitente autorizada, sin nombre). No copiar
+claves en SQL, logs ni GitHub. Cada turno reserva una sola notificación y emplea
+una clave de idempotencia. Sin configuración no envía y deja `unconfigured`.
+Un estado `accepted` solo indica que Resend devolvió un identificador;
+`failed` o `uncertain` no se reintentan. El canal no depende de GitHub, del Mac
+ni de Gmail, pero requiere Supabase Cron y Resend operativos.
 
 Para auditar desde el SQL Editor como administrador, sin activar ningún proceso:
 
 ```sql
 select market_day, slot, observed_at at time zone 'Europe/Madrid' as madrid, result
 from supervisor_private.checks order by observed_at desc limit 10;
+
+select market_day, slot, status, http_status from supervisor_private.notices
+order by attempted_at desc limit 10;
 ```
 
 Calendario versionado: `python -m scripts.supervisor_calendar` genera el bloque
