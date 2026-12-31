@@ -1,11 +1,7 @@
 name: Supervisor · Stock y Arena
 
 on:
-  schedule:
-    - cron: "45 10 * * 1-5"
-      timezone: "Europe/Madrid"
-    - cron: "30 14 * * 1-5"
-      timezone: "Europe/Madrid"
+  # Supabase Cron owns the two market slots. This is a read-only smoke test.
   # On deployment, validate the real read path only. Never alert or replay a day.
   push:
     branches: [main]
@@ -19,7 +15,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: stock-arena-monitor-${{ github.event.schedule || 'probe' }}
+  group: stock-arena-deploy-probe
   cancel-in-progress: false
 
 jobs:
@@ -37,28 +33,7 @@ jobs:
           cache: pip
       - run: python -m pip install -r requirements.txt
       - name: Comprobar sesión, favoritas, decisiones y entregas (solo lectura)
-        id: audit
         env:
-          SUPERVISOR_SCHEDULE: ${{ github.event.schedule }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
         run: python -m scripts.supervise_market
-      - name: Aviso técnico al titular solo en caso de fallo
-        if: >-
-          failure() && github.event_name == 'schedule' &&
-          github.ref == 'refs/heads/main' && github.run_attempt == '1' &&
-          steps.audit.outcome == 'failure'
-        env:
-          SUPERVISOR_FAILED: "true"
-          SUPERVISOR_SLOT: ${{ github.event.schedule == '45 10 * * 1-5' && '10:45' || '14:30' }}
-          SUPERVISOR_CODES: ${{ steps.audit.outputs.codes || 'INFRA' }}
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
-          EMAIL_SMTP_HOST: smtp.gmail.com
-          EMAIL_SMTP_PORT: "465"
-          EMAIL_SMTP_USE_SSL: "true"
-          EMAIL_SMTP_USERNAME: ${{ secrets.EMAIL_SMTP_USERNAME }}
-          EMAIL_SMTP_PASSWORD: ${{ secrets.EMAIL_SMTP_PASSWORD }}
-          EMAIL_SENDER: ${{ secrets.EMAIL_SMTP_USERNAME }}
-          EMAIL_SENDER_NAME: Supervisor Stock y Arena
-        run: python -m scripts.notify_supervisor_failure
