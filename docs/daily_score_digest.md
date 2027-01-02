@@ -57,10 +57,13 @@ destinatarios o mensajes completos de error SMTP en las entregas.
 
 ## Supervisor de sesión
 
-`market-supervisor.yml` usa servidores de GitHub, a las 10:45 y 14:30 de
-Madrid de lunes a viernes. Consulta el calendario XNYS antes de acceder a
-datos. En un festivo no hay comprobación ni aviso. GitHub puede retrasar o
-descartar programaciones; el supervisor no puede avisar si no llega a arrancar.
+Supabase Cron controla las 10:45 y 14:30 de Madrid, de lunes a viernes
+con sesión XNYS. Los trabajos `stock-arena-1045-madrid` y
+`stock-arena-1430-madrid` usan UTC (cron.timezone = GMT): de las dos horas
+candidatas por turno solo la que coincide con Europe/Madrid hace lecturas.
+La clave (día, turno) de `supervisor_private.checks` impide duplicados.
+En festivos no se crea fila ni aviso. El flujo de GitHub
+`market-supervisor.yml` solo prueba las lecturas al publicar, sin reloj ni SMTP.
 
 * Radar: cierres publicados de cada plaza y favoritas actuales del titular.
   Las no compatibles quedan fuera del denominador. A las 10:45 se distingue
@@ -74,12 +77,40 @@ descartar programaciones; el supervisor no puede avisar si no llega a arrancar.
   y una aceptación de correo normal. Un resumen no sustituye al plan.
   Reservas inciertas no prueban aceptación; esta no acredita llegada al buzón.
 
-Las lecturas de Arena pasan por `supervisor_arena_status` (solo servicio,
-sin órdenes ni claves). El despliegue en main prueba las lecturas sin enviar
-avisos. Solo un control programado fallido en su primer intento puede emitir
-un aviso técnico al titular habilitado. Un reintento de Actions no lo repite.
-Si el canal de aviso no está operativo, la ejecución queda fallida en GitHub.
-No se ejecutan recogidas, rondas ni reenvíos desde este flujo.
+Las lecturas de Arena pasan por el agregado privado `supervisor_arena_status`.
+Dos trabajos independientes de Supabase Cron consultan
+`supervisor_private.incident('10:45')` o su equivalente para `14:30`
+tres minutos después del turno. Devuelve NULL si no se debe avisar; si faltó
+el registro en un día de mercado devuelve NO_CHECK tras dos minutos.
+Solo las incidencias se notifican por Resend al destinatario habilitado de
+Stock. No se ejecutan recogidas, rondas ni reenvíos desde este flujo.
+
+La extensión http reside en `extensions`; el emisor solo en `supervisor_private`. Guardar únicamente
+en Supabase Vault `stock_supervisor_resend_key` (clave de solo envío de Resend) y
+`stock_supervisor_from` (dirección remitente autorizada, sin nombre). No copiar
+claves en SQL, logs ni GitHub. Cada turno reserva una sola notificación y emplea
+una clave de idempotencia. Sin configuración no envía y deja `unconfigured`.
+Un estado `accepted` solo indica que Resend devolvió un identificador;
+`failed` o `uncertain` no se reintentan. El canal no depende de GitHub, del Mac
+ni de Gmail, pero requiere Supabase Cron y Resend operativos.
+
+Para auditar desde el SQL Editor como administrador, sin activar ningún proceso:
+
+```sql
+select market_day, slot, observed_at at time zone 'Europe/Madrid' as madrid, result
+from supervisor_private.checks order by observed_at desc limit 10;
+
+select market_day, slot, status, http_status from supervisor_private.notices
+order by attempted_at desc limit 10;
+```
+
+Calendario versionado: `python -m scripts.supervisor_calendar` genera el bloque
+de sesiones y reglas de símbolo para una base vacía. XNYS llega a 2035;
+XSES y XSHG solo a 2026 con la versión fijada de exchange-calendars.
+Ante cambios de calendario o símbolos, revisar y actualizar con una migración
+incremental, sin borrar comprobaciones ni volver a ejecutar la inicial.
+La falta de cobertura se marca CALENDAR. Probar sin red con
+`node scripts/test_supervisor_cron.mjs` (PGlite 0.5.8).
 
 ## Horario y entrega
 

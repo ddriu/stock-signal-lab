@@ -85,3 +85,6 @@ jobs:
 
       - name: Validar permisos y solo lectura del supervisor de Arena
         run: node scripts/validate_supervisor_readonly.mjs "$GITHUB_WORKSPACE"
+
+      - name: Probar horarios, incidencias y no duplicación de Supabase Cron en local
+        run: node scripts/test_supervisor_cron.mjs
